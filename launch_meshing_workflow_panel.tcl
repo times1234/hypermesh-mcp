@@ -347,7 +347,8 @@ proc ::hm_mcp_launcher::build_command {{mode full}} {
             if {![catch {
                 set fh [open $hmbatch_config r]
                 fconfigure $fh -encoding utf-8
-                set hmbatch_path [string trim [gets $fh]]
+                set hmbatch_path [string trim [string map [list "\uFEFF" ""] [gets $fh]]]
+                set hmbatch_path [string trim $hmbatch_path "\""]
                 close $fh
             }]} {
                 if {$hmbatch_path ne "" && [file exists $hmbatch_path]} {
@@ -727,15 +728,26 @@ proc ::hm_mcp_launcher::stop_workflow {} {
         }
         set_status "已请求停止，等待当前阶段保存"
         append_log "\n正在请求后台划分停止 PID=$pid ...\n"
+        set stop_text "stop requested at [clock format [clock seconds] -format {%Y-%m-%d %H:%M:%S}] for PID=$pid"
         if {[catch {
             set fh [open $current_stop_file w]
             fconfigure $fh -encoding utf-8
-            puts $fh "stop requested at [clock format [clock seconds] -format {%Y-%m-%d %H:%M:%S}] for PID=$pid"
+            if {[llength [info commands puts]] > 0} {
+                puts $fh $stop_text
+            } elseif {[llength [info commands chan]] > 0} {
+                chan puts $fh $stop_text
+            } else {
+                error "Tcl puts command is unavailable"
+            }
             close $fh
         } err]} {
             catch {close $fh}
-            set_status "停止请求写入失败"
-            append_log "停止请求写入失败：$err\n日志：$current_log\n"
+            if {[catch {exec cmd.exe /D /C echo $stop_text > $current_stop_file} err2]} {
+                set_status "停止请求写入失败"
+                append_log "停止请求写入失败：$err\n兜底写入也失败：$err2\n日志：$current_log\n"
+            } else {
+                append_log "已写入停止请求：$current_stop_file\n"
+            }
         } else {
             append_log "已写入停止请求：$current_stop_file\n当前 hmbatch 阶段结束后会保存输出 HM，然后本面板会自动打开该 HM。\n"
         }

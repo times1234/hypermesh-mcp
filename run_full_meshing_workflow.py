@@ -1651,8 +1651,8 @@ def run_workflow(args: argparse.Namespace) -> dict[str, Any]:
         **_response_diag(probe),
     )
     _write_json_if_enabled(args.write_json, RUNS_DIR / f"workflow_probe_response_{stamp}.json", probe)
-    if not probe.get("success"):
-        raise RuntimeError("Geometry probe failed. See probe output and console log.")
+    if not probe.get("success") or not str(probe.get("probe_lines") or "").strip():
+        raise RuntimeError("Geometry probe failed or returned no probe lines. See probe output and console log.")
 
     _log("[2/6] Classify solids and execute Phase 2 finalization")
     _diag(diagnostic_log_path, "classification_start", probe_file=str(probe_path))

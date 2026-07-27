@@ -19,7 +19,8 @@ DEFAULT_HYPERMESH_DIR = Path(
 DEFAULT_HMBATCH = DEFAULT_HYPERMESH_DIR / "hmbatch.exe"
 DEFAULT_HW = DEFAULT_HYPERMESH_DIR / "hw.exe"
 DEFAULT_GUI_PORT = 47881
-RUNS_DIR = Path(__file__).resolve().parent / "runs"
+PROJECT_DIR = Path(__file__).resolve().parent
+RUNS_DIR = PROJECT_DIR / "runs"
 GUI_REALTIME_DIAG_PATH = RUNS_DIR / "mcp_gui_realtime_diagnostics_latest.jsonl"
 
 
@@ -323,12 +324,13 @@ def _candidate_hmbatch_paths() -> list[Path]:
     if env_path:
         candidates.append(env_path)
 
-    local_config = ROOT / "hypermesh_batch_path.txt"
+    local_config = PROJECT_DIR / "hypermesh_batch_path.txt"
     if local_config.exists():
-        try:
-            config_path = _normalize_path(local_config.read_text(encoding="utf-8", errors="replace").splitlines()[0])
-        except IndexError:
-            config_path = None
+        config_path = None
+        for line in local_config.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+            if line.strip():
+                config_path = _normalize_path(line)
+                break
         if config_path:
             candidates.append(config_path)
 
@@ -7083,7 +7085,16 @@ def build_chinese_meshing_workflow_report(report_data: dict[str, Any]) -> str:
                     f"{_mcp_fmt_int(item.get('unfixed_aspect', 0))}"
                 )
             else:
-                lines.append(f"- step={item.get('step', 'unknown')} batch={item.get('batch', '')} status={item.get('status', '')} solids={item.get('solid_ids', '')}")
+                detail = (
+                    f"- step={item.get('step', 'unknown')} "
+                    f"batch={item.get('batch', '')} "
+                    f"status={item.get('status', '')} "
+                    f"solids={item.get('solid_ids', '')}"
+                )
+                message = item.get("message") or item.get("reason") or item.get("error")
+                if message:
+                    detail += f" message={message}"
+                lines.append(detail)
     lines.append("")
 
     if generated_files:

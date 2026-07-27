@@ -13,6 +13,7 @@ import re
 import shutil
 import sys
 import time
+import traceback
 from pathlib import Path
 from typing import Any
 
@@ -1245,13 +1246,86 @@ def _normalize_args(args: argparse.Namespace) -> None:
         args.gear_tooth_feature_angle = 15.0
 
 
+def _write_early_failure_summary(args: argparse.Namespace, exc: Exception) -> dict[str, Any]:
+    stamp = args.stamp or _now_stamp()
+    args.stamp = stamp
+    RUNS_DIR.mkdir(exist_ok=True)
+    OUTPUTS_DIR.mkdir(exist_ok=True)
+
+    output_path = Path(args.output).resolve() if args.output else OUTPUTS_DIR / f"full_mesh_batch_{stamp}.hm"
+    report_path = RUNS_DIR / f"workflow_report_{stamp}.txt"
+    popup_path = RUNS_DIR / f"workflow_popup_summary_{stamp}.txt"
+    diagnostic_log_path = RUNS_DIR / f"workflow_diagnostics_{stamp}.jsonl"
+    error_text = str(exc)
+    error_item = {
+        "step": "startup",
+        "status": "exception",
+        "message": error_text,
+    }
+    workflow: dict[str, Any] = {
+        "stamp": stamp,
+        "mode": "hmbatch",
+        "input_model_path": str(Path(args.input).resolve()) if getattr(args, "input", None) else "",
+        "output_hm_path": str(output_path),
+        "success": False,
+        "steps": {},
+        "errors": [error_item],
+        "warnings": ["Background workflow stopped before meshing could start."],
+        "diagnostic_log_path": str(diagnostic_log_path),
+    }
+    report_data = {
+        "stamp": stamp,
+        "success": False,
+        "output_hm_path": str(output_path),
+        "classification": {},
+        "drag_count": 0,
+        "drag": {},
+        "spin": {},
+        "tetra": {},
+        "final_save": {},
+        "repair_summary": {},
+        "errors": workflow["errors"],
+        "warnings": workflow["warnings"],
+        "parameters": vars(args),
+        "part_parameters": [],
+        "skipped_probe": {},
+        "skipped_existing_mesh": {},
+        "generated_files": {
+            "中文报告": str(report_path),
+            "实时诊断日志": str(diagnostic_log_path),
+        },
+    }
+    report = hm.write_chinese_meshing_workflow_report(report_data, output_path=str(report_path))
+    workflow["report_path"] = report.get("report_path")
+    popup_lines = [
+        "后台划分启动失败",
+        "",
+        f"错误：{error_text}",
+        "",
+        "如果错误是找不到 hmbatch.exe，请在项目目录双击 configure_hmbatch_path.bat，",
+        "然后重新 source 面板并再次点击后台划分。",
+    ]
+    popup_path.write_text("\n".join(popup_lines).rstrip() + "\n", encoding="utf-8", errors="replace")
+    workflow["popup_report_path"] = str(popup_path)
+    workflow["exception_traceback"] = traceback.format_exc()
+    visible_runner._write_json_if_enabled(args.write_json, RUNS_DIR / f"workflow_summary_{stamp}.json", workflow)
+    visible_runner._write_json_if_enabled(args.write_json, RUNS_DIR / "workflow_latest_summary.json", workflow)
+    visible_runner._diag(diagnostic_log_path, "batch_workflow_early_failure", error=error_text, workflow=workflow)
+    _log(f"Chinese report: {workflow.get('report_path')}")
+    _log(f"Popup summary: {workflow.get('popup_report_path')}")
+    return workflow
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     _normalize_args(args)
+    if not args.stamp:
+        args.stamp = _now_stamp()
     try:
         summary = run_workflow(args)
     except Exception as exc:
         _log(f"ERROR: {exc}")
+        _write_early_failure_summary(args, exc)
         return 1
 
     counts = summary.get("steps", {}).get("final_save", {}).get("response", "")

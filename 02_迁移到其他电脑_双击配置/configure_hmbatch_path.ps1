@@ -1,6 +1,10 @@
+param(
+    [string]$ProjectDir = (Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path))
+)
+
 $ErrorActionPreference = "SilentlyContinue"
 
-$ProjectDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$ProjectDir = (Resolve-Path -LiteralPath $ProjectDir).Path
 $ConfigFile = Join-Path $ProjectDir "hypermesh_batch_path.txt"
 
 function Test-HmBatchPath {

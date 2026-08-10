@@ -1,7 +1,8 @@
 @echo off
 setlocal
 
-set "PROJECT_DIR=%~dp0"
+set "LAUNCHER_DIR=%~dp0"
+set "PROJECT_DIR=%~dp0..\\"
 cd /d "%PROJECT_DIR%"
 
 echo Configuring HyperMesh background batch executable...
@@ -9,7 +10,7 @@ echo Project directory:
 echo   %PROJECT_DIR%
 echo.
 
-powershell -NoProfile -ExecutionPolicy Bypass -File "%PROJECT_DIR%configure_hmbatch_path.ps1"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%LAUNCHER_DIR%configure_hmbatch_path.ps1" -ProjectDir "%PROJECT_DIR%"
 set "CODE=%ERRORLEVEL%"
 
 echo.

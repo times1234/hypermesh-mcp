@@ -13,6 +13,8 @@ namespace eval ::hm_mcp_launcher {
     variable listener_retry_count 10
     variable last_listener_errors ""
     variable output_path [file normalize [file join $project_dir outputs full_mesh_from_panel.hm]]
+    variable hm_step_path ""
+    variable ansa_bridge_state_path [file normalize [file join $project_dir runs ansa_selected_step.json]]
     variable auto_listener 1
     variable continue_on_error 1
 
@@ -58,8 +60,8 @@ namespace eval ::hm_mcp_launcher {
     variable current_stop_file ""
     variable background_input_path ""
     variable last_log_size 0
-    variable log_poll_ms 4000
-    variable pid_check_ms 8000
+    variable log_poll_ms 1200
+    variable pid_check_ms 1800
     variable last_pid_check_ms 0
     variable log_max_lines 1200
     variable status_text "状态：未运行"
@@ -198,7 +200,10 @@ proc ::hm_mcp_launcher::manual_connection_help_text {} {
 }
 
 proc ::hm_mcp_launcher::make_stamp {} {
-    return [clock format [clock seconds] -format "%Y%m%d_%H%M%S"]
+    set base [clock format [clock seconds] -format "%Y%m%d_%H%M%S"]
+    set ms [format "%03d" [expr {[clock milliseconds] % 1000}]]
+    set tail [format "%04d" [expr {int(rand() * 10000)}]]
+    return "${base}_${ms}_${tail}"
 }
 
 proc ::hm_mcp_launcher::clamp_number {value low high fallback} {
@@ -418,6 +423,23 @@ proc ::hm_mcp_launcher::save_background_snapshot {} {
     return $snapshot
 }
 
+proc ::hm_mcp_launcher::normalized_hm_step_path {} {
+    variable hm_step_path
+    set p [string trim $hm_step_path]
+    if {$p eq ""} {
+        return ""
+    }
+    set p [file normalize $p]
+    set ext [string tolower [file extension $p]]
+    if {[lsearch -exact {.stp .step .hm} $ext] < 0} {
+        error "HM 输入文件必须是 .stp / .step / .hm：$p"
+    }
+    if {![file exists $p]} {
+        error "HM 输入文件不存在：$p"
+    }
+    return $p
+}
+
 proc ::hm_mcp_launcher::read_new_log_data {} {
     variable current_log
     variable last_log_size
@@ -459,6 +481,174 @@ proc ::hm_mcp_launcher::background_output_from_log {text} {
     return $output
 }
 
+proc ::hm_mcp_launcher::parallel_hm_success_from_log {text} {
+    return [regexp {(?m)^HM success:\s*True\s*$} $text]
+}
+
+proc ::hm_mcp_launcher::parallel_hm_usable_from_log {text} {
+    if {[regexp {(?m)^HM usable:\s*True\s*$} $text]} {
+        return 1
+    }
+    return [expr {[parallel_hm_success_from_log $text] || [parallel_hm_has_elements_from_log $text]}]
+}
+
+proc ::hm_mcp_launcher::parallel_severity_from_log {text} {
+    set severity ""
+    foreach line [split $text "\n"] {
+        if {[regexp {^Parallel severity:\s*(.+)$} $line -> value]} {
+            set severity [string trim $value]
+        }
+    }
+    return $severity
+}
+
+proc ::hm_mcp_launcher::parallel_report_from_log {text} {
+    set report ""
+    foreach line [split $text "\n"] {
+        if {[regexp {^Parallel report:\s*(.+)$} $line -> value]} {
+            set report [string trim $value]
+        }
+    }
+    return $report
+}
+
+proc ::hm_mcp_launcher::parallel_state_from_log {text} {
+    set state ""
+    foreach line [split $text "\n"] {
+        if {[regexp {^Parallel state:\s*(.+)$} $line -> value]} {
+            set state [string trim $value]
+        }
+    }
+    return $state
+}
+
+proc ::hm_mcp_launcher::parallel_hm_has_elements_from_log {text} {
+    foreach line [split $text "\n"] {
+        if {[regexp {MCP_FINAL_COUNTS\s+elems=([0-9]+)} $line -> elems]} {
+            if {[expr {int($elems)}] > 0} {
+                return 1
+            }
+        }
+    }
+    return 0
+}
+
+proc ::hm_mcp_launcher::parallel_ansa_inp_from_log {text} {
+    set inp ""
+    foreach line [split $text "\n"] {
+        if {[regexp {^ANSA INP:\s*(.+)$} $line -> path]} {
+            set inp [string trim $path]
+        }
+    }
+    return $inp
+}
+
+proc ::hm_mcp_launcher::path_is_ascii {value} {
+    return [expr {[string length $value] == [string bytelength $value]}]
+}
+
+proc ::hm_mcp_launcher::safe_ansa_import_dir {} {
+    variable project_dir
+    if {[::hm_mcp_launcher::path_is_ascii $project_dir]} {
+        return [file normalize [file join $project_dir runs ansa_import_safe]]
+    }
+
+    set volume [file volume $project_dir]
+    if {$volume ne "" && [::hm_mcp_launcher::path_is_ascii $volume]} {
+        set volume [string map {"\\" "/"} $volume]
+        return [file normalize "${volume}/hm_ansa_exp_hmbatch_work"]
+    }
+
+    return [file normalize [file join [pwd] hm_ansa_exp_hmbatch_work]]
+}
+
+proc ::hm_mcp_launcher::stage_ansa_inp_for_hm_import {inp} {
+    variable current_stamp
+
+    if {[::hm_mcp_launcher::path_is_ascii $inp]} {
+        return $inp
+    }
+
+    set safe_dir [::hm_mcp_launcher::safe_ansa_import_dir]
+    file mkdir $safe_dir
+    set staged [file normalize [file join $safe_dir "ansa_import_$current_stamp.inp"]]
+    set idx 1
+    while {[file exists $staged]} {
+        set staged [file normalize [file join $safe_dir "ansa_import_${current_stamp}_$idx.inp"]]
+        incr idx
+    }
+    file copy $inp $staged
+    append_log "ANSA INP 路径含中文/非 ASCII，已复制到英文临时路径供 HyperMesh 导入：$staged\n"
+    return $staged
+}
+
+proc ::hm_mcp_launcher::parallel_ansa_success_from_log {text} {
+    return [regexp {(?m)^ANSA success:\s*True\s*$} $text]
+}
+
+proc ::hm_mcp_launcher::parallel_hm_final_elements_from_log {text} {
+    set elems ""
+    foreach line [split $text "\n"] {
+        if {[regexp {^HM final elements:\s*([0-9]+)} $line -> value]} {
+            set elems $value
+        }
+    }
+    return $elems
+}
+
+proc ::hm_mcp_launcher::read_utf8_text_file {path} {
+    set fh [open $path r]
+    fconfigure $fh -encoding utf-8
+    set text [read $fh]
+    close $fh
+    return $text
+}
+
+proc ::hm_mcp_launcher::wait_for_file {path {timeout_ms 3000}} {
+    set deadline [expr {[clock milliseconds] + $timeout_ms}]
+    while {[clock milliseconds] < $deadline} {
+        if {[file exists $path]} {
+            return 1
+        }
+        after 100
+        catch {update}
+    }
+    return [file exists $path]
+}
+
+proc ::hm_mcp_launcher::cleanup_assemblies_only {{source_label ""}} {
+    set removed 0
+    foreach entity_type {assems assemblies} {
+        set ids {}
+        if {[catch {
+            *createmark $entity_type 1 all
+            set ids [hm_getmark $entity_type 1]
+        }]} {
+            continue
+        }
+        set n [llength $ids]
+        if {$n <= 0} {
+            continue
+        }
+        catch {hm_answernext yes}
+        if {[catch {
+            *deletemark $entity_type 1
+        } err]} {
+            append_log "Assembly 层级清理跳过：$err\n"
+            continue
+        }
+        incr removed $n
+    }
+    if {$removed > 0} {
+        if {$source_label eq ""} {
+            append_log "已清理 Assembly 层级：$removed 个；Components/网格保留。\n"
+        } else {
+            append_log "$source_label 已清理 Assembly 层级：$removed 个；Components/网格保留。\n"
+        }
+    }
+    return $removed
+}
+
 proc ::hm_mcp_launcher::open_background_output_if_ready {log_text} {
     set output [background_output_from_log $log_text]
     if {$output eq ""} {
@@ -466,7 +656,7 @@ proc ::hm_mcp_launcher::open_background_output_if_ready {log_text} {
         return 0
     }
     set output [file normalize $output]
-    if {![file exists $output]} {
+    if {![::hm_mcp_launcher::wait_for_file $output 5000]} {
         append_log "后台输出文件不存在，跳过自动打开：$output\n"
         return 0
     }
@@ -475,6 +665,7 @@ proc ::hm_mcp_launcher::open_background_output_if_ready {log_text} {
     if {[catch {
         catch {hm_answernext yes}
         *readfile "$output_tcl"
+        ::hm_mcp_launcher::cleanup_assemblies_only "HM 后台结果"
         catch {*fit}
     } err]} {
         append_log "自动打开后台结果失败：$err\n"
@@ -482,6 +673,67 @@ proc ::hm_mcp_launcher::open_background_output_if_ready {log_text} {
     }
     append_log "已在当前 HyperMesh 界面打开后台划分结果。\n"
     return 1
+}
+
+proc ::hm_mcp_launcher::import_ansa_inp_if_ready {log_text} {
+    set inp [parallel_ansa_inp_from_log $log_text]
+    if {$inp eq ""} {
+        append_log "并行结果中未找到 ANSA INP 路径，跳过 ANSA 网格导入。\n"
+        return 0
+    }
+    set inp [file normalize $inp]
+    if {![::hm_mcp_launcher::wait_for_file $inp 5000]} {
+        append_log "ANSA INP 文件不存在，跳过导入：$inp\n"
+        return 0
+    }
+    if {[catch {set import_inp [::hm_mcp_launcher::stage_ansa_inp_for_hm_import $inp]} err]} {
+        append_log "准备 ANSA INP 英文导入路径失败：$err\n"
+        return 0
+    }
+    set inp_tcl [string map {"\\" "/"} $import_inp]
+    append_log "正在导入 ANSA INP 网格到当前 HyperMesh：$import_inp\n"
+    if {[catch {
+        catch {hm_answernext yes}
+        *feinputpreserveincludefiles
+        *createstringarray 8 "Abaqus " "Standard3D " "LOADCOLS_DISPLAY_SKIP " "SYSTCOLS_DISPLAY_SKIP " \
+            "CONTACTSURF_DISPLAY_SKIP " "IMPORT_MATERIAL_METADATA " "ANSA_PARALLEL_IMPORT " ""
+        *feinputwithdata2 "\#abaqus\\abaqus" "$inp_tcl" 0 0 0 0 0 1 8 1 0
+        *createmark elems 1 all
+        set elem_count [llength [hm_getmark elems 1]]
+        *createmark comps 1 all
+        set comp_count [llength [hm_getmark comps 1]]
+        catch {*fit}
+    } err]} {
+        append_log "导入 ANSA INP 失败：$err\n"
+        return 0
+    }
+    append_log "已导入 ANSA INP：当前 elems=$elem_count comps=$comp_count。\n"
+    return 1
+}
+
+proc ::hm_mcp_launcher::open_parallel_outputs_if_ready {log_text} {
+    set opened_hm 0
+    if {[parallel_hm_success_from_log $log_text]} {
+        set opened_hm [open_background_output_if_ready $log_text]
+    } elseif {[parallel_hm_has_elements_from_log $log_text]} {
+        append_log "HM 后台结果有网格单元但存在警告/退回，仍然打开 HM 输出用于合并查看。\n"
+        set opened_hm [open_background_output_if_ready $log_text]
+    } else {
+        append_log "HM 后台结果未成功或零网格，跳过自动打开 HM 输出。\n"
+    }
+    set imported_ansa [import_ansa_inp_if_ready $log_text]
+    if {$opened_hm || $imported_ansa} {
+        set state [parallel_state_from_log $log_text]
+        if {$state ne ""} {
+            append_log "并行状态文件：$state\n"
+        }
+        set report [parallel_report_from_log $log_text]
+        if {$report ne ""} {
+            append_log "并行划分报告：$report\n"
+        }
+        return 1
+    }
+    return 0
 }
 
 proc ::hm_mcp_launcher::show_background_popup_summary_if_needed {} {
@@ -517,6 +769,159 @@ proc ::hm_mcp_launcher::show_background_popup_summary_if_needed {} {
     return 1
 }
 
+proc ::hm_mcp_launcher::show_parallel_popup_summary_if_needed {log_text} {
+    variable project_dir
+    variable current_stamp
+
+    if {$current_stamp eq ""} {
+        return 0
+    }
+
+    set hm_ok [parallel_hm_usable_from_log $log_text]
+    set ansa_ok [parallel_ansa_success_from_log $log_text]
+    set severity [parallel_severity_from_log $log_text]
+    set hm_elems [parallel_hm_final_elements_from_log $log_text]
+    set report_path [parallel_report_from_log $log_text]
+
+    set lines {}
+    set icon "info"
+    if {$hm_ok && $ansa_ok && ($severity eq "ok" || $severity eq "")} {
+        lappend lines "全部划分成功。"
+    } elseif {$hm_ok && $ansa_ok} {
+        set icon "warning"
+        lappend lines "HM 与 ANSA 都生成了可用结果，但存在警告。"
+    } elseif {$hm_ok && !$ansa_ok} {
+        set icon "warning"
+        lappend lines "部分完成：HM 生成了可用网格，ANSA 未生成可用 INP。"
+    } elseif {!$hm_ok && $ansa_ok} {
+        set icon "warning"
+        lappend lines "部分完成：ANSA 生成了可用 INP，HM 未生成可用网格。"
+    } else {
+        set icon "error"
+        lappend lines "HM 与 ANSA 都没有生成可合并的可用结果。"
+    }
+
+    lappend lines ""
+    if {$hm_ok} {
+        set hm_text "是"
+    } else {
+        set hm_text "否"
+    }
+    if {$ansa_ok} {
+        set ansa_text "是"
+    } else {
+        set ansa_text "否"
+    }
+
+    if {$hm_elems ne ""} {
+        lappend lines "HM：可用=$hm_text，单元数=$hm_elems"
+    } else {
+        lappend lines "HM：可用=$hm_text"
+    }
+    set hm_popup_path [file normalize [file join $project_dir runs "workflow_popup_summary_$current_stamp.txt"]]
+    if {[file exists $hm_popup_path]} {
+        if {![catch {set hm_popup [read_utf8_text_file $hm_popup_path]} err]} {
+            if {[string first "没有实体退回到 2D 面网格" $hm_popup] < 0} {
+                lappend lines ""
+                lappend lines "HM 质量提示："
+                lappend lines [string trim $hm_popup]
+                if {$icon eq "info"} {
+                    set icon "warning"
+                }
+            }
+        } else {
+            append_log "读取 HM 后台弹窗摘要失败：$err\n"
+        }
+    }
+
+    set ansa_part_count ""
+    set ansa_total_count ""
+    set ansa_skipped_count 0
+    set ansa_failed_count 0
+    set ansa_message ""
+    set ansa_issue_lines {}
+    if {$report_path ne "" && [file exists $report_path]} {
+        if {![catch {set report_text [read_utf8_text_file $report_path]} err]} {
+            set collect_mode ""
+            foreach line [split $report_text "\n"] {
+                if {[regexp {^  message:\s*(.*)$} $line -> value]} {
+                    set ansa_message [string trim $value]
+                } elseif {[regexp {^  parts:\s*meshed=([^ ]+)\s*/\s*total=([^ ]+)} $line -> meshed total]} {
+                    set ansa_part_count [string trim $meshed]
+                    set ansa_total_count [string trim $total]
+                } elseif {[regexp {^  skipped_part_count:\s*([0-9]+)} $line -> value]} {
+                    set ansa_skipped_count $value
+                } elseif {[regexp {^  failed_part_count:\s*([0-9]+)} $line -> value]} {
+                    set ansa_failed_count $value
+                } elseif {[regexp {^  skipped_parts:} $line]} {
+                    set collect_mode "未划分"
+                } elseif {[regexp {^  failed_parts:} $line]} {
+                    set collect_mode "划分失败"
+                } elseif {$collect_mode ne "" && [regexp {^    -\s*(.+)$} $line -> value]} {
+                    if {[llength $ansa_issue_lines] < 12} {
+                        lappend ansa_issue_lines "$collect_mode：$value"
+                    }
+                } elseif {[string index $line 0] eq "\[" || [regexp {^  [a-zA-Z_]+:} $line]} {
+                    set collect_mode ""
+                }
+            }
+            append_log "并行详细报告：$report_path\n"
+        } else {
+            append_log "读取并行报告失败：$err\n"
+        }
+    }
+
+    lappend lines ""
+    if {$ansa_ok && [expr {int($ansa_skipped_count)}] == 0 && [expr {int($ansa_failed_count)}] == 0} {
+        if {$ansa_part_count ne "" && $ansa_total_count ne ""} {
+            lappend lines "ANSA：全部划分成功（$ansa_part_count / $ansa_total_count 个部件）。"
+        } else {
+            lappend lines "ANSA：全部划分成功。"
+        }
+    } elseif {$ansa_ok} {
+        set icon "warning"
+        lappend lines "ANSA：部分部件未划分成功。"
+        lappend lines "未划分：$ansa_skipped_count 个；划分失败：$ansa_failed_count 个。"
+        if {[llength $ansa_issue_lines] > 0} {
+            lappend lines "涉及部件："
+            foreach item $ansa_issue_lines {
+                lappend lines "  - $item"
+            }
+            set total_issue_count [expr {int($ansa_skipped_count) + int($ansa_failed_count)}]
+            if {$total_issue_count > [llength $ansa_issue_lines]} {
+                lappend lines "  - ... 其余部件请看运行日志/并行报告。"
+            }
+        } elseif {$ansa_message ne ""} {
+            lappend lines "ANSA 信息：$ansa_message"
+        }
+    } else {
+        set icon "warning"
+        if {$ansa_message ne ""} {
+            lappend lines "ANSA：未全部划分成功。$ansa_message"
+        } else {
+            lappend lines "ANSA：未全部划分成功。"
+        }
+    }
+
+    set popup_path [file normalize [file join $project_dir runs "parallel_popup_summary_$current_stamp.txt"]]
+    if {![catch {
+        set fh [open $popup_path w]
+        fconfigure $fh -encoding utf-8
+        puts $fh [join $lines "\n"]
+        close $fh
+    } err]} {
+        append_log "正在显示 HM+ANSA 并行结果弹窗：$popup_path\n"
+    } else {
+        catch {close $fh}
+        append_log "写入 HM+ANSA 并行结果弹窗摘要失败：$err\n"
+    }
+
+    catch {
+        tk_messageBox -type ok -icon $icon -title "HM+ANSA 同时划分结果" -message [join $lines "\n"]
+    }
+    return 1
+}
+
 proc ::hm_mcp_launcher::cmd_quote_arg {value} {
     set text [file nativename $value]
     set text [string map {"%" "%%" "\"" "\"\""} $text]
@@ -527,18 +932,21 @@ proc ::hm_mcp_launcher::vbs_quote {value} {
     return "\"[string map {"\"" "\"\""} $value]\""
 }
 
+proc ::hm_mcp_launcher::write_argv_file {path argv_list} {
+    set fh [open $path w]
+    fconfigure $fh -encoding utf-8
+    foreach arg $argv_list {
+        puts $fh $arg
+    }
+    close $fh
+}
+
 proc ::hm_mcp_launcher::start_hidden_logged_process {cmd log_path} {
     variable project_dir
     variable current_stamp
 
-    if {![catch {
-        set pids [exec {*}$cmd > $log_path 2>@1 &]
-    } direct_err]} {
-        return $pids
-    }
-
     if {[llength [info commands puts]] == 0} {
-        error "direct background launch failed: $direct_err; Tcl puts command is unavailable, cannot create hidden launcher files"
+        error "Tcl puts command is unavailable, cannot create hidden launcher files"
     }
 
     set cmd_path [file normalize [file join $project_dir runs "panel_hidden_launch_$current_stamp.cmd"]]
@@ -567,7 +975,13 @@ proc ::hm_mcp_launcher::start_hidden_logged_process {cmd log_path} {
     puts $fh "WScript.Quit code"
     close $fh
 
-    return [exec wscript.exe [file nativename $vbs_path] &]
+    if {![catch {
+        set pids [exec wscript.exe [file nativename $vbs_path] &]
+    } hidden_err]} {
+        return $pids
+    }
+
+    return [exec {*}$cmd > $log_path 2>@1 &]
 }
 
 proc ::hm_mcp_launcher::poll_log {} {
@@ -609,9 +1023,35 @@ proc ::hm_mcp_launcher::poll_log {} {
                 if {$current_mode eq "background"} {
                     open_background_output_if_ready $text
                     show_background_popup_summary_if_needed
+                } elseif {$current_mode eq "parallel"} {
+                    open_parallel_outputs_if_ready $text
+                    show_parallel_popup_summary_if_needed $text
                 }
-                if {[string first "Success: True" $text] >= 0} {
+                if {$current_mode eq "parallel"} {
+                    set severity [parallel_severity_from_log $text]
+                    if {$severity eq "ok"} {
+                        set_status "完成合并"
+                    } elseif {$severity eq "warning"} {
+                        set_status "完成合并，存在警告"
+                    } elseif {$severity eq "partial"} {
+                        set_status "部分完成，已导入可用结果"
+                    } elseif {$severity eq "stopped"} {
+                        set_status "已停止"
+                    } elseif {$severity eq "failed"} {
+                        set_status "并行划分失败，请查看日志"
+                    } elseif {[parallel_hm_usable_from_log $text] && [regexp {(?m)^ANSA success:\s*True\s*$} $text]} {
+                        set_status "完成合并，存在警告"
+                    } elseif {[parallel_hm_usable_from_log $text]} {
+                        set_status "HM 已完成，ANSA 侧失败或未输出"
+                    } elseif {[regexp {(?m)^ANSA success:\s*True\s*$} $text]} {
+                        set_status "ANSA 已完成，HM 侧失败或零网格"
+                    } else {
+                        set_status "流程结束，但存在失败或警告，请查看日志"
+                    }
+                } elseif {[regexp {(?m)^Success:\s*True\s*$} $text]} {
                     set_status "完成划分"
+                } elseif {$current_mode eq "background" && [parallel_hm_has_elements_from_log $text]} {
+                    set_status "完成划分，存在警告"
                 } else {
                     set_status "流程结束，但存在失败或警告，请查看日志"
                 }
@@ -663,14 +1103,27 @@ proc ::hm_mcp_launcher::start_workflow {{mode full}} {
     normalize_mesh_parameters
 
     if {$mode eq "background"} {
-        set_status "正在保存当前模型快照"
-        append_log "正在保存当前 HyperMesh 模型为后台划分快照...\n"
-        if {[catch {set snapshot_path [save_background_snapshot]} err]} {
-            set_status "后台快照保存失败"
+        if {[catch {set picked_background_input [normalized_hm_step_path]} err]} {
+            set_status "HM STEP 输入无效"
             append_log "后台划分无法启动：$err\n"
+            tk_messageBox -icon warning -title "HM STEP 输入无效" -message $err
             return
         }
-        append_log "后台划分快照：$snapshot_path\n"
+        if {$picked_background_input ne ""} {
+            variable background_input_path
+            set background_input_path $picked_background_input
+            append_log "后台划分使用 HM 输入文件：$background_input_path\n"
+        } else {
+            set_status "正在保存当前模型快照"
+            append_log "HM STEP 为空，正在保存当前 HyperMesh 模型为后台划分快照...\n"
+            if {[catch {set snapshot_path [save_background_snapshot]} err]} {
+                set_status "后台快照保存失败"
+                append_log "后台划分无法启动：$err\n"
+                tk_messageBox -icon warning -title "HM 没有可划分模型" -message "HM 面板未选择 STEP，且当前 HyperMesh 模型快照保存失败。\n\n请先在 HM 面板选择 HM STEP，或在 HyperMesh 中导入模型。\n\n$err"
+                return
+            }
+            append_log "后台划分快照：$snapshot_path\n"
+        }
     } elseif {$auto_listener} {
         set_status "正在建立 HyperMesh 连接"
         append_log "正在建立 HyperMesh 连接...\n"
@@ -720,14 +1173,23 @@ proc ::hm_mcp_launcher::stop_workflow {} {
     }
 
     set pid $current_pid
-    if {$current_mode eq "background"} {
+    if {$current_mode eq "background" || $current_mode eq "parallel"} {
         if {$current_stop_file eq ""} {
             variable project_dir
             variable current_stamp
-            set current_stop_file [file normalize [file join $project_dir runs "stop_background_$current_stamp.flag"]]
+            if {$current_mode eq "parallel"} {
+                set current_stop_file [file normalize [file join $project_dir runs "stop_parallel_$current_stamp.flag"]]
+            } else {
+                set current_stop_file [file normalize [file join $project_dir runs "stop_background_$current_stamp.flag"]]
+            }
         }
-        set_status "已请求停止，等待当前阶段保存"
-        append_log "\n正在请求后台划分停止 PID=$pid ...\n"
+        if {$current_mode eq "parallel"} {
+            set_status "已请求停止 HM+ANSA，等待协调器收尾"
+            append_log "\n正在请求 HM+ANSA 同时划分停止 PID=$pid ...\n"
+        } else {
+            set_status "已请求停止，等待当前阶段保存"
+            append_log "\n正在请求后台划分停止 PID=$pid ...\n"
+        }
         set stop_text "stop requested at [clock format [clock seconds] -format {%Y-%m-%d %H:%M:%S}] for PID=$pid"
         if {[catch {
             set fh [open $current_stop_file w]
@@ -749,7 +1211,11 @@ proc ::hm_mcp_launcher::stop_workflow {} {
                 append_log "已写入停止请求：$current_stop_file\n"
             }
         } else {
-            append_log "已写入停止请求：$current_stop_file\n当前 hmbatch 阶段结束后会保存输出 HM，然后本面板会自动打开该 HM。\n"
+            if {$current_mode eq "parallel"} {
+                append_log "已写入停止请求：$current_stop_file\n协调器会同时停止 HM 后台和 ANSA no-gui 子进程。\n"
+            } else {
+                append_log "已写入停止请求：$current_stop_file\n当前 hmbatch 阶段结束后会保存输出 HM，然后本面板会自动打开该 HM。\n"
+            }
         }
         after $log_poll_ms ::hm_mcp_launcher::poll_log
     } else {
@@ -775,14 +1241,330 @@ proc ::hm_mcp_launcher::browse_output_path {} {
     }
 }
 
+proc ::hm_mcp_launcher::browse_hm_step_path {} {
+    variable hm_step_path
+    set picked [tk_getOpenFile -title "选择 HM 侧输入模型" -filetypes {{"STEP/HM files" {.stp .step .hm}} {"STEP files" {.stp .step}} {"HyperMesh files" {.hm}} {"All files" {*}}}]
+    if {$picked ne ""} {
+        set hm_step_path [file normalize $picked]
+        refresh_hm_step_display
+    }
+}
+
+proc ::hm_mcp_launcher::clear_hm_step_path {} {
+    variable hm_step_path
+    set hm_step_path ""
+    refresh_hm_step_display
+}
+
+proc ::hm_mcp_launcher::hm_step_display_text {} {
+    variable hm_step_path
+    set p [string trim $hm_step_path]
+    if {$p eq ""} {
+        return "拖拽 HM STEP/HM 到这里 · 点击选择"
+    }
+    return "已选择 · [file tail $p]"
+}
+
+proc ::hm_mcp_launcher::refresh_hm_step_display {} {
+    set w [panel_window]
+    if {[winfo exists $w.root.main.left.hmstepbox.text]} {
+        $w.root.main.left.hmstepbox.text configure -text [hm_step_display_text]
+    }
+    if {[winfo exists $w.root.main.left.hmstepbox.canvas]} {
+        $w.root.main.left.hmstepbox.canvas itemconfigure hmsteptext -text [hm_step_display_text]
+    }
+}
+
+proc ::hm_mcp_launcher::set_hm_step_from_drop {raw} {
+    variable hm_step_path
+    set data [string trim $raw]
+    if {$data eq ""} {
+        return
+    }
+    set open_brace [format %c 123]
+    set close_brace [format %c 125]
+    if {[string index $data 0] eq $open_brace} {
+        set close_at [string first $close_brace $data]
+        if {$close_at > 0} {
+            set data [string range $data 1 [expr {$close_at - 1}]]
+        }
+    } else {
+        set data [lindex $data 0]
+    }
+    set data [string trim $data "\""]
+    if {$data ne ""} {
+        set normalized [file normalize $data]
+        if {![file exists $normalized]} {
+            tk_messageBox -icon warning -title "HM 输入文件不存在" -message "拖入的 HM STEP/HM 文件不存在或无法访问：\n$normalized"
+            return
+        }
+        set ext [string tolower [file extension $normalized]]
+        if {[lsearch -exact {.stp .step .hm} $ext] < 0} {
+            tk_messageBox -icon warning -title "HM 输入格式不支持" -message "请拖入 .stp / .step / .hm 文件：\n$normalized"
+            return
+        }
+        set hm_step_path $normalized
+        refresh_hm_step_display
+    }
+}
+
+proc ::hm_mcp_launcher::find_ansa_base {} {
+    variable project_dir
+    set candidates {}
+    set configured_file [file normalize [file join $project_dir ansa_auto_mesh_dir.txt]]
+    if {[file exists $configured_file]} {
+        if {![catch {
+            set fh [open $configured_file r]
+            fconfigure $fh -encoding utf-8
+            set configured_path [string trim [read $fh]]
+            close $fh
+        }]} {
+            if {$configured_path ne ""} {
+                lappend candidates [file normalize $configured_path]
+            }
+        } else {
+            catch {close $fh}
+        }
+    }
+    if {[info exists ::env(ANSA_AUTO_MESH_DIR)] && [string trim $::env(ANSA_AUTO_MESH_DIR)] ne ""} {
+        lappend candidates [file normalize $::env(ANSA_AUTO_MESH_DIR)]
+    }
+    lappend candidates \
+        [file normalize [file join $project_dir ansa_mesh_tool]] \
+        [file normalize [file join [file dirname $project_dir] ansa_auto ansa_mesh_tool]] \
+        [file normalize [file join [file dirname [file dirname $project_dir]] ansa_auto ansa_mesh_tool]] \
+        [file normalize "E:/ansa_auto/ansa_mesh_tool"]
+    foreach candidate $candidates {
+        if {[file exists [file join $candidate main.xaml]] && [file exists [file join $candidate runner.py]]} {
+            return $candidate
+        }
+    }
+    return ""
+}
+
+proc ::hm_mcp_launcher::enable_hm_step_drop {widget} {
+    variable project_dir
+    set ansa_base [find_ansa_base]
+    set dnd_candidates {}
+    if {$ansa_base ne ""} {
+        lappend dnd_candidates \
+            [file normalize [file join $ansa_base vendor tkinterdnd2 tkdnd win-x64]] \
+            [file normalize [file join $ansa_base vendor tkinterdnd2 tkdnd win-x64-tcl9]]
+    }
+    lappend dnd_candidates \
+        [file normalize [file join [file dirname $project_dir] ansa_auto ansa_mesh_tool vendor tkinterdnd2 tkdnd win-x64]] \
+        [file normalize [file join [file dirname $project_dir] ansa_auto ansa_mesh_tool vendor tkinterdnd2 tkdnd win-x64-tcl9]] \
+        [file normalize "E:/ansa_auto/ansa_mesh_tool/vendor/tkinterdnd2/tkdnd/win-x64"] \
+        [file normalize "E:/ansa_auto/ansa_mesh_tool/vendor/tkinterdnd2/tkdnd/win-x64-tcl9"]
+    foreach candidate $dnd_candidates {
+        if {[file exists $candidate]} {
+            lappend ::auto_path $candidate
+        }
+    }
+    if {[catch {package require tkdnd}]} {
+        return 0
+    }
+    if {[catch {
+        tkdnd::drop_target register $widget DND_Files
+        bind $widget <<Drop>> {::hm_mcp_launcher::set_hm_step_from_drop %D}
+    }]} {
+        return 0
+    }
+    return 1
+}
+
+proc ::hm_mcp_launcher::open_ansa_auto_mesh {} {
+    variable project_dir
+    set ansa_base [find_ansa_base]
+    set candidates [list \
+        [file normalize [file join $project_dir "启动_ANSA_桥接.vbs"]] \
+    ]
+    if {$ansa_base ne ""} {
+        lappend candidates [file normalize [file join $ansa_base "启动 ANSA Auto Mesh.vbs"]]
+    }
+    lappend candidates \
+        [file normalize [file join [file dirname $project_dir] ansa_auto ansa_mesh_tool "启动 ANSA Auto Mesh.vbs"]] \
+        [file normalize [file join [file dirname [file dirname $project_dir]] ansa_auto ansa_mesh_tool "启动 ANSA Auto Mesh.vbs"]] \
+        [file normalize "E:/ansa_auto/ansa_mesh_tool/启动 ANSA Auto Mesh.vbs"]
+    set launcher ""
+    foreach candidate $candidates {
+        if {[file exists $candidate]} {
+            set launcher $candidate
+            break
+        }
+    }
+    if {$launcher eq ""} {
+        set message "没有找到 ANSA Auto Mesh 启动器。\n\n请确认实验入口或正式入口存在。"
+        append_log "$message\n"
+        tk_messageBox -icon warning -title "找不到 ANSA 工具" -message $message
+        return
+    }
+    append_log "正在打开 ANSA Auto Mesh：$launcher\n"
+    if {[catch {exec cmd /c start "" [file nativename $launcher] &} err]} {
+        append_log "打开 ANSA Auto Mesh 失败：$err\n"
+        tk_messageBox -icon warning -title "打开 ANSA 失败" -message $err
+    }
+}
+
+proc ::hm_mcp_launcher::start_parallel_hm_ansa {} {
+    variable current_pid
+    variable ansa_bridge_state_path
+    variable project_dir
+    variable python_exe
+    variable current_log
+    variable current_stamp
+    variable current_mode
+    variable current_stop_file
+    variable last_log_size
+    variable last_pid_check_ms
+    variable background_input_path
+
+    if {$current_pid ne ""} {
+        set_status "当前已有流程在运行"
+        append_log "\n当前已有后台流程在运行，先停止或等待它结束。\n"
+        return
+    }
+
+    ensure_directories
+    set current_stamp [make_stamp]
+    set current_mode "parallel"
+    set current_log [file normalize [file join $project_dir runs "panel_parallel_hm_ansa_$current_stamp.log"]]
+    set current_stop_file [file normalize [file join $project_dir runs "stop_parallel_$current_stamp.flag"]]
+    if {[file exists $current_stop_file]} {
+        catch {file delete $current_stop_file}
+    }
+    set last_log_size 0
+    set last_pid_check_ms 0
+    replace_log ""
+    normalize_mesh_parameters
+
+    if {[catch {set hm_input [normalized_hm_step_path]} err]} {
+        set_status "HM STEP 输入无效"
+        append_log "HM+ANSA 同时划分无法启动：$err\n"
+        tk_messageBox -icon warning -title "HM STEP 输入无效" -message $err
+        return
+    }
+
+    if {$hm_input eq ""} {
+        set_status "正在保存当前 HM 模型快照"
+        append_log "HM+ANSA 同时划分：HM STEP 为空，正在尝试保存当前 HyperMesh 模型快照。\n"
+        if {[catch {set snapshot_path [save_background_snapshot]} err]} {
+            set_status "HM 输入为空且当前模型不可用"
+            append_log "HM+ANSA 同时划分无法启动：$err\n"
+            tk_messageBox -icon warning -title "HM 输入缺失" -message "同时划分需要 HM 有输入。\n\n你可以：\n1. 在左侧 HM STEP/HM 输入框选择或拖入 HM 用的 STEP/HM；或\n2. 先在当前 HyperMesh 界面导入模型。\n\n当前尝试保存 HM 快照失败：\n$err"
+            return
+        }
+        set background_input_path $snapshot_path
+        append_log "HM+ANSA 同时划分：HM 将使用当前模型快照：$snapshot_path\n"
+    } else {
+        set background_input_path $hm_input
+        append_log "HM+ANSA 同时划分：HM 将使用 $hm_input\n"
+    }
+
+    if {![::hm_mcp_launcher::wait_for_file $ansa_bridge_state_path 3000]} {
+        set message "ANSA 侧还没有可读取的 STEP 选择状态。\n\n请先点击“打开ANSA划分”，在 ANSA 界面拖入/选择 ANSA STEP。\n\n状态文件应写入：\n$ansa_bridge_state_path"
+        set_status "等待 ANSA STEP"
+        append_log "$message\n"
+        tk_messageBox -icon info -title "请先选择 ANSA STEP" -message $message
+        return
+    }
+    set ansa_step ""
+    if {[catch {
+        set fh [open $ansa_bridge_state_path r]
+        fconfigure $fh -encoding utf-8
+        set bridge_text [read $fh]
+        close $fh
+        if {[regexp {"step_path"[ \t\r\n]*:[ \t\r\n]*"([^"]+)"} $bridge_text -> parsed_step]} {
+            set ansa_step [string map {\\\\ \\} $parsed_step]
+        }
+    } err]} {
+        catch {close $fh}
+        set message "读取 ANSA STEP 状态失败：$err\n\n状态文件：$ansa_bridge_state_path"
+        set_status "ANSA STEP 状态读取失败"
+        append_log "$message\n"
+        tk_messageBox -icon warning -title "ANSA STEP 状态读取失败" -message $message
+        return
+    }
+    if {$ansa_step eq "" || ![file exists $ansa_step]} {
+        set message "ANSA STEP 状态文件存在，但里面的 STEP 路径无效。\n\n请重新点击“打开ANSA划分”，在 ANSA 界面重新拖入/选择 ANSA STEP。\n\n状态文件：$ansa_bridge_state_path\n读取到：$ansa_step"
+        set_status "ANSA STEP 无效"
+        append_log "$message\n"
+        tk_messageBox -icon warning -title "ANSA STEP 无效" -message $message
+        return
+    }
+
+    append_log "检测到 ANSA STEP：$ansa_step\n"
+
+    set hm_cmd [build_command background]
+    set hm_argv_file [file normalize [file join $project_dir runs "parallel_hm_args_$current_stamp.txt"]]
+    if {[catch {write_argv_file $hm_argv_file $hm_cmd} err]} {
+        set_status "写入 HM 参数失败"
+        append_log "HM+ANSA 同时划分无法启动：写入 HM 参数失败：$err\n"
+        tk_messageBox -icon warning -title "写入 HM 参数失败" -message $err
+        return
+    }
+    if {![::hm_mcp_launcher::wait_for_file $hm_argv_file 2000]} {
+        set message "HM 参数临时文件尚未写入完成：$hm_argv_file"
+        set_status "HM 参数文件缺失"
+        append_log "$message\n"
+        tk_messageBox -icon warning -title "HM 参数文件缺失" -message $message
+        return
+    }
+
+    set coordinator [file normalize [file join $project_dir parallel_hm_ansa.py]]
+    if {![file exists $coordinator]} {
+        set message "未找到并行协调器：$coordinator"
+        set_status "并行协调器缺失"
+        append_log "$message\n"
+        tk_messageBox -icon warning -title "并行协调器缺失" -message $message
+        return
+    }
+    set ansa_base [find_ansa_base]
+    if {$ansa_base eq ""} {
+        set message "没有找到 ANSA Auto Mesh 工具目录。\n\n请确认 ansa_mesh_tool 存在，或设置环境变量 ANSA_AUTO_MESH_DIR 指向 ansa_mesh_tool。"
+        set_status "ANSA 工具目录缺失"
+        append_log "$message\n"
+        tk_messageBox -icon warning -title "ANSA 工具目录缺失" -message $message
+        return
+    }
+    set cmd [list $python_exe $coordinator \
+        --hm-argv-file $hm_argv_file \
+        --ansa-state $ansa_bridge_state_path \
+        --ansa-base $ansa_base \
+        --project-dir $project_dir \
+        --stamp $current_stamp \
+        --stop-file $current_stop_file]
+
+    set old_pwd [pwd]
+    set_status "HM+ANSA 同时划分运行中"
+    append_log "正在启动 HM+ANSA 同时划分协调器...\n日志文件：$current_log\n\n"
+    if {[catch {
+        cd $project_dir
+        set pids [start_hidden_logged_process $cmd $current_log]
+    } err]} {
+        catch {cd $old_pwd}
+        set_status "并行启动失败"
+        append_log "无法启动 HM+ANSA 同时划分：$err\n"
+        tk_messageBox -icon warning -title "并行启动失败" -message $err
+        return
+    }
+    catch {cd $old_pwd}
+
+    set current_pid [lindex $pids 0]
+    set_status "HM+ANSA 同时划分运行中，PID=$current_pid"
+    append_log "已启动协调器，PID=$current_pid。\n\n"
+    keep_panel_visible
+    after 1000 ::hm_mcp_launcher::poll_log
+}
+
 proc ::hm_mcp_launcher::add_row {parent row label variable hint} {
     ttk::label $parent.l$row -text $label -anchor w -style HMLabel.TLabel
     ttk::entry $parent.e$row -textvariable $variable -width 16 -style HM.TEntry
     grid $parent.l$row -row $row -column 0 -sticky ew -padx {0 10} -pady 4
-    grid $parent.e$row -row $row -column 1 -sticky ew -pady 4
+    grid $parent.e$row -row $row -column 1 -sticky w -pady 4
     if {$hint ne ""} {
-        ttk::label $parent.h$row -text $hint -anchor w -style HMHunt.TLabel
-        grid $parent.h$row -row $row -column 2 -sticky ew -padx {8 0} -pady 4
+        ttk::label $parent.h$row -text $hint -anchor w -style HMHunt.TLabel -wraplength 260 -justify left
+        grid $parent.h$row -row $row -column 2 -columnspan 2 -sticky ew -padx {8 0} -pady 4
     }
 }
 
@@ -811,8 +1593,8 @@ proc ::hm_mcp_launcher::build_ui {} {
 
     toplevel $w
     wm title $w "HyperMesh 自动网格划分"
-    wm minsize $w 980 680
-    wm geometry $w 1080x1260+80+40
+    wm minsize $w 1220 720
+    wm geometry $w 1320x1260+30+40
     catch {wm attributes $w -topmost 1}
 
     catch {
@@ -848,62 +1630,87 @@ proc ::hm_mcp_launcher::build_ui {} {
 
     ttk::frame $w.root.main -style HMRoot.TFrame
     grid $w.root.main -row 3 -column 0 -sticky ew -pady {0 10}
-    grid columnconfigure $w.root.main 0 -weight 1
-    grid columnconfigure $w.root.main 1 -weight 1
+    grid columnconfigure $w.root.main 0 -weight 56
+    grid columnconfigure $w.root.main 1 -weight 44
+    grid rowconfigure $w.root.main 0 -weight 1
 
     ttk::labelframe $w.root.main.left -text "项目和尺寸限制" -padding 12 -style HMSection.TLabelframe
-    grid $w.root.main.left -row 0 -column 0 -sticky nsew -padx {0 8}
-    grid columnconfigure $w.root.main.left 1 -weight 1
-    add_row $w.root.main.left 0 "项目目录" ::hm_mcp_launcher::project_dir ""
-    ttk::label $w.root.main.left.l1 -text "输出 HM 文件" -anchor w -style HMLabel.TLabel
-    ttk::entry $w.root.main.left.e1 -textvariable ::hm_mcp_launcher::output_path -style HM.TEntry
-    ttk::button $w.root.main.left.b1 -text "浏览" -style HM.TButton -command ::hm_mcp_launcher::browse_output_path
-    grid $w.root.main.left.l1 -row 1 -column 0 -sticky ew -padx {0 12} -pady 5
-    grid $w.root.main.left.e1 -row 1 -column 1 -sticky ew -pady 5
-    grid $w.root.main.left.b1 -row 1 -column 2 -sticky ew -padx {8 0} -pady 5
+    grid $w.root.main.left -row 0 -column 0 -sticky nsew -padx {0 16}
+    grid columnconfigure $w.root.main.left 0 -weight 0 -minsize 145
+    grid columnconfigure $w.root.main.left 1 -weight 0 -minsize 100
+    grid columnconfigure $w.root.main.left 2 -weight 1 -minsize 220
+    grid columnconfigure $w.root.main.left 3 -weight 0 -minsize 76
+    grid rowconfigure $w.root.main.left 14 -weight 1
+    ttk::frame $w.root.main.left.hmstepbox -style HMRoot.TFrame -padding 0
+    canvas $w.root.main.left.hmstepbox.canvas -width 1 -height 92 -background "#eaf4ff" -highlightthickness 1 -highlightbackground "#75b7ff" -borderwidth 0
+    $w.root.main.left.hmstepbox.canvas create text 1 1 -text [::hm_mcp_launcher::hm_step_display_text] -tags hmsteptext -fill "#0b559f" -font {"Microsoft YaHei UI" 12 bold} -anchor center -justify center -width 420
+    button $w.root.main.left.hmstepbox.clear -text "×" -font {"Microsoft YaHei UI" 10 bold} -command ::hm_mcp_launcher::clear_hm_step_path -relief flat -background "#f8fbff" -foreground "#667085" -width 2
+    grid $w.root.main.left.hmstepbox -row 0 -column 0 -columnspan 4 -sticky ew -pady {0 16}
+    grid $w.root.main.left.hmstepbox.canvas -row 0 -column 0 -sticky ew
+    grid $w.root.main.left.hmstepbox.clear -row 0 -column 0 -sticky ne -padx {0 6} -pady {6 0}
+    grid columnconfigure $w.root.main.left.hmstepbox 0 -weight 1
+    bind $w.root.main.left.hmstepbox.canvas <Configure> {%W coords hmsteptext [expr {%w / 2}] [expr {%h / 2}]; %W itemconfigure hmsteptext -width [expr {%w - 44}]}
+    bind $w.root.main.left.hmstepbox <Button-1> ::hm_mcp_launcher::browse_hm_step_path
+    bind $w.root.main.left.hmstepbox.canvas <Button-1> ::hm_mcp_launcher::browse_hm_step_path
+    if {[::hm_mcp_launcher::enable_hm_step_drop $w.root.main.left.hmstepbox.canvas]} {
+        append_log "HM STEP 投放框已启用拖拽导入。\n"
+    }
+    if {[::hm_mcp_launcher::enable_hm_step_drop $w.root.main.left.hmstepbox]} {
+        append_log "HM STEP 输入框已启用拖拽导入。\n"
+    }
+    ttk::label $w.root.main.left.outl -text "输出 HM 文件" -anchor w -style HMLabel.TLabel
+    ttk::frame $w.root.main.left.outrow -style HMCard.TFrame
+    ttk::entry $w.root.main.left.outrow.oute -textvariable ::hm_mcp_launcher::output_path -style HM.TEntry
+    ttk::button $w.root.main.left.outrow.outb -text "浏览" -style HM.TButton -command ::hm_mcp_launcher::browse_output_path
+    grid $w.root.main.left.outl -row 1 -column 0 -sticky ew -padx {0 12} -pady {3 7}
+    grid $w.root.main.left.outrow -row 1 -column 1 -columnspan 3 -sticky ew -pady {3 7}
+    pack $w.root.main.left.outrow.outb -side right -padx {8 0}
+    pack $w.root.main.left.outrow.oute -side left -fill x -expand 1
     ttk::separator $w.root.main.left.sep1 -orient horizontal
-    grid $w.root.main.left.sep1 -row 2 -column 0 -columnspan 3 -sticky ew -pady 7
+    grid $w.root.main.left.sep1 -row 2 -column 0 -columnspan 4 -sticky ew -pady {9 10}
     add_row $w.root.main.left 3 "drag 尺寸下限" ::hm_mcp_launcher::drag_element_size_min "自动尺寸下限"
     add_row $w.root.main.left 4 "drag 尺寸上限" ::hm_mcp_launcher::drag_element_size_max "自动尺寸上限"
     add_row $w.root.main.left 5 "tetra目标下限" ::hm_mcp_launcher::tetra_element_size_min "目标尺寸下限"
     add_row $w.root.main.left 6 "tetra目标上限" ::hm_mcp_launcher::tetra_element_size_max "目标尺寸上限"
     add_row $w.root.main.left 7 "tetra最小下限" ::hm_mcp_launcher::tetra_min_element_size_min "最小尺寸下限"
     add_row $w.root.main.left 8 "tetra最小上限" ::hm_mcp_launcher::tetra_min_element_size_max "最小尺寸上限"
-    add_row $w.root.main.left 9 "spin份数下限" ::hm_mcp_launcher::spin_density_min "按半径自动计算后的下限"
-    add_row $w.root.main.left 10 "spin份数上限" ::hm_mcp_launcher::spin_density_max "按半径自动计算后的上限"
+    add_row $w.root.main.left 9 "spin份数下限" ::hm_mcp_launcher::spin_density_min "半径计算下限"
+    add_row $w.root.main.left 10 "spin份数上限" ::hm_mcp_launcher::spin_density_max "半径计算上限"
     ttk::checkbutton $w.root.main.left.auto -text "开始前自动建立/刷新 HyperMesh 连接" -variable ::hm_mcp_launcher::auto_listener -style HMCheck.TCheckbutton
-    add_row $w.root.main.left 11 "spin section size min" ::hm_mcp_launcher::spin_section_element_size_min "spin section 2D size min"
-    add_row $w.root.main.left 12 "spin section size max" ::hm_mcp_launcher::spin_section_element_size_max "spin section 2D size max"
-    grid $w.root.main.left.auto -row 13 -column 0 -columnspan 3 -sticky w -pady {7 0}
+    add_row $w.root.main.left 11 "spin section size min" ::hm_mcp_launcher::spin_section_element_size_min "2D size min"
+    add_row $w.root.main.left 12 "spin section size max" ::hm_mcp_launcher::spin_section_element_size_max "2D size max"
+    grid $w.root.main.left.auto -row 13 -column 0 -columnspan 4 -sticky w -pady {9 0}
+    ttk::frame $w.root.main.left.fill -style HMCard.TFrame
+    grid $w.root.main.left.fill -row 14 -column 0 -columnspan 4 -sticky nsew
 
     ttk::labelframe $w.root.main.right -text "质量和修复参数" -padding 12 -style HMSection.TLabelframe
-    grid $w.root.main.right -row 0 -column 1 -sticky nsew -padx {8 0}
+    grid $w.root.main.right -row 0 -column 1 -sticky nsew -padx {0 0}
     grid columnconfigure $w.root.main.right 1 -weight 0 -minsize 92
-    grid columnconfigure $w.root.main.right 2 -weight 1
+    grid columnconfigure $w.root.main.right 2 -weight 0 -minsize 220
     ttk::checkbutton $w.root.main.right.dragaspect -text "drag三层" -variable ::hm_mcp_launcher::drag_aspect_guard -style HMCheck.TCheckbutton
     grid $w.root.main.right.dragaspect -row 9 -column 0 -columnspan 3 -sticky w -pady {7 0}
     add_row $w.root.main.right 0 "drag 贴合比例" ::hm_mcp_launcher::drag_fit_tolerance_ratio "越小越严格"
     add_row $w.root.main.right 1 "drag 重试次数" ::hm_mcp_launcher::drag_retry_count ""
-    add_row $w.root.main.right 2 "tetra 最大偏差" ::hm_mcp_launcher::tetra_max_deviation "用于 HyperMesh 生成 2D 面网格的 max_dev"
+    add_row $w.root.main.right 2 "tetra 最大偏差" ::hm_mcp_launcher::tetra_max_deviation "2D max_dev"
     add_row $w.root.main.right 3 "tetra 特征角" ::hm_mcp_launcher::tetra_feature_angle ""
     add_row $w.root.main.right 4 "tetra 增长率" ::hm_mcp_launcher::tetra_growth_rate ""
     add_row $w.root.main.right 5 "tetra 贴合比例" ::hm_mcp_launcher::tetra_fit_tolerance_ratio ""
-    add_row $w.root.main.right 6 "最大 chord dev 下降值" ::hm_mcp_launcher::tetra_chord_dev_degrade_delta "修复后最大 chord dev 增量超过此值则退回"
+    add_row $w.root.main.right 6 "最大 chord dev 下降值" ::hm_mcp_launcher::tetra_chord_dev_degrade_delta "超过则退回"
     add_row $w.root.main.right 7 "目标 vol skew" ::hm_mcp_launcher::tetra_target_vol_skew ""
     add_row $w.root.main.right 8 "修复 vol skew" ::hm_mcp_launcher::tetra_repair_vol_skew ""
     ttk::checkbutton $w.root.main.right.gearrefine -text "启用齿面加厚/加密模型" -variable ::hm_mcp_launcher::use_gear_tooth_refinement -style HMCheck.TCheckbutton
     grid $w.root.main.right.gearrefine -row 10 -column 0 -columnspan 3 -sticky w -pady {7 0}
-    add_row $w.root.main.right 11 "齿面tetra下限" ::hm_mcp_launcher::gear_tooth_element_size_min "默认=上限，固定尺寸"
-    add_row $w.root.main.right 12 "齿面tetra上限" ::hm_mcp_launcher::gear_tooth_element_size_max "默认=下限，固定尺寸"
-    add_row $w.root.main.right 13 "齿面最小下限" ::hm_mcp_launcher::gear_tooth_min_element_size_min "默认=上限，固定最小尺寸"
-    add_row $w.root.main.right 14 "齿面最小上限" ::hm_mcp_launcher::gear_tooth_min_element_size_max "默认=下限，固定最小尺寸"
-    add_row $w.root.main.right 15 "齿面特征角" ::hm_mcp_launcher::gear_tooth_feature_angle "默认比普通tetra小30%"
+    add_row $w.root.main.right 11 "齿面tetra下限" ::hm_mcp_launcher::gear_tooth_element_size_min "固定尺寸"
+    add_row $w.root.main.right 12 "齿面tetra上限" ::hm_mcp_launcher::gear_tooth_element_size_max "固定尺寸"
+    add_row $w.root.main.right 13 "齿面最小下限" ::hm_mcp_launcher::gear_tooth_min_element_size_min "固定最小"
+    add_row $w.root.main.right 14 "齿面最小上限" ::hm_mcp_launcher::gear_tooth_min_element_size_max "固定最小"
+    add_row $w.root.main.right 15 "齿面特征角" ::hm_mcp_launcher::gear_tooth_feature_angle "小30%"
 
     ttk::labelframe $w.root.logbox -text "运行日志" -padding 12 -style HMSection.TLabelframe
     grid $w.root.logbox -row 5 -column 0 -sticky nsew -pady {0 10}
     grid rowconfigure $w.root.logbox 0 -weight 1
     grid columnconfigure $w.root.logbox 0 -weight 1
-    text $w.root.logbox.text -height 8 -wrap none -state disabled -font {"Consolas" 11} -background "#101828" -foreground "#e5e7eb" -insertbackground "#e5e7eb" -relief flat -borderwidth 0
+    text $w.root.logbox.text -height 11 -wrap none -state disabled -font {"Consolas" 11} -background "#101828" -foreground "#e5e7eb" -insertbackground "#e5e7eb" -relief flat -borderwidth 0
     ttk::scrollbar $w.root.logbox.ys -orient vertical -command "$w.root.logbox.text yview"
     ttk::scrollbar $w.root.logbox.xs -orient horizontal -command "$w.root.logbox.text xview"
     $w.root.logbox.text configure -yscrollcommand "$w.root.logbox.ys set" -xscrollcommand "$w.root.logbox.xs set"
@@ -913,6 +1720,8 @@ proc ::hm_mcp_launcher::build_ui {} {
 
     ttk::frame $w.root.actions -style HMRoot.TFrame
     grid $w.root.actions -row 6 -column 0 -sticky ew
+    ttk::label $w.root.actions.hmgroup -text "HM 相关" -style HMSub.TLabel
+    ttk::label $w.root.actions.extgroup -text "扩展/联合" -style HMSub.TLabel
     ttk::button $w.root.actions.connect -text "仅建立连接" -style HM.TButton -command {
         ::hm_mcp_launcher::set_status "正在建立 HyperMesh 连接"
         ::hm_mcp_launcher::append_log "正在建立 HyperMesh 连接...\n"
@@ -925,17 +1734,23 @@ proc ::hm_mcp_launcher::build_ui {} {
             ::hm_mcp_launcher::append_log "连接成功：$p\n当前端口：$::hm_mcp_launcher::port\n"
         }
     }
-    ttk::button $w.root.actions.run -text "开始划分" -style HM.TButton -command ::hm_mcp_launcher::start_workflow
-    ttk::button $w.root.actions.background -text "后台划分" -style HM.TButton -command {::hm_mcp_launcher::start_workflow background}
+    ttk::button $w.root.actions.run -text "HM划分" -style HM.TButton -command ::hm_mcp_launcher::start_workflow
+    ttk::button $w.root.actions.background -text "HM后台划分" -style HM.TButton -command {::hm_mcp_launcher::start_workflow background}
+    ttk::button $w.root.actions.ansa -text "打开ANSA划分" -style HM.TButton -command ::hm_mcp_launcher::open_ansa_auto_mesh
+    ttk::button $w.root.actions.parallel -text "HM+ANSA同时划分" -style HM.TButton -command ::hm_mcp_launcher::start_parallel_hm_ansa
     ttk::button $w.root.actions.gearpreview -text "只划分齿面网格" -style HM.TButton -command {::hm_mcp_launcher::start_workflow gear_preview}
     ttk::button $w.root.actions.deletegearpreview -text "删除齿面网格" -style HM.TButton -command {::hm_mcp_launcher::start_workflow delete_gear_preview}
-    ttk::button $w.root.actions.stop -text "停止当前流程" -style HMStop.TButton -command ::hm_mcp_launcher::stop_workflow
-    grid $w.root.actions.connect -row 0 -column 0 -padx {0 12}
-    grid $w.root.actions.run -row 0 -column 1 -padx 12
-    grid $w.root.actions.background -row 0 -column 2 -padx 12
-    grid $w.root.actions.gearpreview -row 0 -column 3 -padx 12
-    grid $w.root.actions.deletegearpreview -row 0 -column 4 -padx 12
-    grid $w.root.actions.stop -row 0 -column 5 -padx 12
+    ttk::button $w.root.actions.stop -text "停止" -style HMStop.TButton -command ::hm_mcp_launcher::stop_workflow
+    grid $w.root.actions.hmgroup -row 0 -column 0 -sticky w -padx {0 10} -pady {0 4}
+    grid $w.root.actions.connect -row 0 -column 1 -padx {0 12} -pady {0 4}
+    grid $w.root.actions.run -row 0 -column 2 -padx 12 -pady {0 4}
+    grid $w.root.actions.background -row 0 -column 3 -padx 12 -pady {0 4}
+    grid $w.root.actions.stop -row 0 -column 4 -padx 12 -pady {0 4}
+    grid $w.root.actions.extgroup -row 1 -column 0 -sticky w -padx {0 10} -pady {6 0}
+    grid $w.root.actions.ansa -row 1 -column 1 -padx {0 12} -pady {6 0}
+    grid $w.root.actions.parallel -row 1 -column 2 -padx 12 -pady {6 0}
+    grid $w.root.actions.gearpreview -row 1 -column 3 -padx 12 -pady {6 0}
+    grid $w.root.actions.deletegearpreview -row 1 -column 4 -padx 12 -pady {6 0}
 }
 
 ::hm_mcp_launcher::build_ui

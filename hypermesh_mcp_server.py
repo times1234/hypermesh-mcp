@@ -665,7 +665,17 @@ def _gui_response_reason(result: dict[str, Any] | None) -> str:
 
 
 def _write_run_script(script: str) -> Path:
-    run_dir = _ensure_runs_dir()
+    # EXPERIMENT NOTE:
+    # HyperMesh/hmbatch 2020 is not reliable when the -tcl source path contains
+    # non-ASCII characters.  The experimental integration folder intentionally
+    # has Chinese characters in its name, so keep hmbatch source scripts in a
+    # short ASCII-only work folder on the same drive.
+    drive = PROJECT_DIR.drive or Path.cwd().drive
+    if drive:
+        run_dir = Path(f"{drive}\\hm_ansa_exp_hmbatch_tcl")
+    else:
+        run_dir = PROJECT_DIR.parent / "hm_ansa_exp_hmbatch_tcl"
+    run_dir.mkdir(exist_ok=True)
     timestamp = time.strftime("%Y%m%d_%H%M%S")
     script_path = run_dir / f"hypermesh_mcp_{timestamp}_{os.getpid()}.tcl"
     script_path.write_text(script, encoding="utf-8")
@@ -841,6 +851,29 @@ def _recommended_timeout_from_script(script: str) -> int | None:
 def _parse_probe_facts(line: str):
     """Parse a PROBE: line into a dict with field aliases."""
     import re
+
+    def parse_scalar(value: str):
+        raw = value.strip().strip('"').strip("{}")
+        try:
+            if "." in raw or "e" in raw.lower():
+                return float(raw)
+            return int(raw)
+        except ValueError:
+            # HyperMesh occasionally prints adjacent text without a separator,
+            # for example "dz=66.8241304442599End".  Keep normal strings
+            # untouched, but recover scalar numeric fields when they start
+            # with a valid number followed by stray letters.
+            if "," not in raw:
+                match = re.match(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", raw)
+                if match:
+                    tail = raw[match.end():].strip()
+                    if tail and tail[0].isalpha():
+                        number = match.group(0)
+                        if "." in number or "e" in number.lower():
+                            return float(number)
+                        return int(number)
+            return value.strip('"')
+
     facts = {}
     line = line.strip()
     if line.startswith("PROBE:"):
@@ -852,14 +885,7 @@ def _parse_probe_facts(line: str):
         if "=" not in pair:
             continue
         k, v = pair.split("=", 1)
-        v = v.strip('"')
-        try:
-            if "." in v:
-                facts[k] = float(v)
-            else:
-                facts[k] = int(v)
-        except ValueError:
-            facts[k] = v
+        facts[k] = parse_scalar(v)
     ALIASES = {"id": "solid_id", "solid": "solid_id", "sc": "surf_count", "comp": "component_name",
                "mn": "min_dim", "mx": "max_dim", "md": "mid_dim", "diag": "diagonal",
                "src_surf": "source_surface_id", "drag_axis": "drag_axis",
@@ -870,6 +896,30 @@ def _parse_probe_facts(line: str):
         if old in facts and new not in facts:
             facts[new] = facts[old]
     return facts
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        import re
+
+        text = str(value).strip().strip('"').strip("{}")
+        if "," not in text:
+            match = re.match(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", text)
+            if match:
+                try:
+                    return float(match.group(0))
+                except ValueError:
+                    pass
+        return default
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return int(_safe_float(value, float(default)))
 
 
 def _probe_int_list_value(value: Any) -> list[int]:
@@ -974,8 +1024,8 @@ def _spin_cutsection_params_from_probe(facts: dict[str, Any], allow_oblique_axis
     The spin axis is the smallest bbox direction. The split plane must contain
     that axis, so its normal is chosen from one of the two radial directions.
     """
-    x0, y0, z0 = (float(facts.get(k, 0.0) or 0.0) for k in ("x0", "y0", "z0"))
-    x1, y1, z1 = (float(facts.get(k, 0.0) or 0.0) for k in ("x1", "y1", "z1"))
+    x0, y0, z0 = (_safe_float(facts.get(k, 0.0) or 0.0) for k in ("x0", "y0", "z0"))
+    x1, y1, z1 = (_safe_float(facts.get(k, 0.0) or 0.0) for k in ("x1", "y1", "z1"))
     cx = (x0 + x1) / 2.0
     cy = (y0 + y1) / 2.0
     cz = (z0 + z1) / 2.0
@@ -1025,21 +1075,25 @@ def _spin_params_from_probe(facts: dict[str, Any], allow_oblique_axis: bool = Tr
 def _gear_reason_from_probe(facts: dict[str, Any]) -> str | None:
     """Return a gear classification reason from geometry facts only."""
     min_repeated_tooth_faces = 12
-    sc = int(facts.get("surf_count", 0) or 0)
-    dx, dy, dz = float(facts.get("dx", 0) or 0), float(facts.get("dy", 0) or 0), float(facts.get("dz", 0) or 0)
+    sc = _safe_int(facts.get("surf_count", 0) or 0)
+    dx, dy, dz = (
+        _safe_float(facts.get("dx", 0) or 0),
+        _safe_float(facts.get("dy", 0) or 0),
+        _safe_float(facts.get("dz", 0) or 0),
+    )
     dims = sorted([dx, dy, dz])
     mn, md, mx = dims[0], dims[1], dims[2]
     if mx <= 0 or md <= 0:
         return None
-    src_surf = int(facts.get("source_surface_id", -1) or -1)
+    src_surf = _safe_int(facts.get("source_surface_id", -1) or -1, -1)
     mn_mx = mn / mx
     md_mx = md / mx
     mn_md = mn / md
     mx_md = mx / md
-    tooth_count = int(facts.get("gear_tooth_count", 0) or 0)
+    tooth_count = _safe_int(facts.get("gear_tooth_count", 0) or 0)
     tooth_density = tooth_count / max(sc, 1)
-    src_inner_loops = int(facts.get("source_inner_loop_count", 0) or 0)
-    src_boundary_nodes = int(facts.get("source_boundary_node_count", 0) or 0)
+    src_inner_loops = _safe_int(facts.get("source_inner_loop_count", 0) or 0)
+    src_boundary_nodes = _safe_int(facts.get("source_boundary_node_count", 0) or 0)
 
     # Small closed gears can have too few separate side surfaces for the
     # tooth-face probe to count them, but their source section exposes a dense
@@ -1127,12 +1181,12 @@ def _tetra_execution_batches(results: dict[str, dict[str, Any]]) -> list[dict[st
 
     def risk_score(item: dict[str, Any]) -> float:
         dims = item.get("dims", {})
-        dx = float(dims.get("dx", 0))
-        dy = float(dims.get("dy", 0))
-        dz = float(dims.get("dz", 0))
+        dx = _safe_float(dims.get("dx", 0))
+        dy = _safe_float(dims.get("dy", 0))
+        dz = _safe_float(dims.get("dz", 0))
         diag = (dx * dx + dy * dy + dz * dz) ** 0.5
-        sc = float(item.get("surf_count", 0))
-        min_size = max(0.2, float(item.get("min_element_size", 0.5)))
+        sc = _safe_float(item.get("surf_count", 0))
+        min_size = max(0.2, _safe_float(item.get("min_element_size", 0.5), 0.5))
         return sc * max(diag, 1.0) / min_size
 
     batches: list[dict[str, Any]] = []
@@ -1172,8 +1226,8 @@ def _tetra_execution_batches(results: dict[str, dict[str, Any]]) -> list[dict[st
         ordered_members = sorted(
             members,
             key=lambda value: (
-                int(value.get("tetra_group_order", 0) or 0),
-                int(value.get("solid_id", 0)),
+                _safe_int(value.get("tetra_group_order", 0) or 0),
+                _safe_int(value.get("solid_id", 0)),
             ),
         )
         grouped_items.append(
@@ -1181,7 +1235,7 @@ def _tetra_execution_batches(results: dict[str, dict[str, Any]]) -> list[dict[st
                 "items": ordered_members,
                 "sort_key": (
                     0 if any(value.get("strategy") == "gear_aware_tetra" for value in ordered_members) else 1,
-                    min(int(value.get("solid_id", 0)) for value in ordered_members),
+                    min(_safe_int(value.get("solid_id", 0)) for value in ordered_members),
                 ),
                 "group_id": tetra_group_id,
             }
@@ -1190,18 +1244,18 @@ def _tetra_execution_batches(results: dict[str, dict[str, Any]]) -> list[dict[st
         grouped_items.append(
             {
                 "items": [item],
-                "sort_key": (0 if item.get("strategy") == "gear_aware_tetra" else 1, int(item.get("solid_id", 0))),
+                "sort_key": (0 if item.get("strategy") == "gear_aware_tetra" else 1, _safe_int(item.get("solid_id", 0))),
                 "group_id": "",
             }
         )
 
     for group_entry in sorted(grouped_items, key=lambda value: value["sort_key"]):
         group_items = group_entry["items"]
-        solid_ids = [int(value.get("solid_id", 0)) for value in group_items]
+        solid_ids = [_safe_int(value.get("solid_id", 0)) for value in group_items]
         score = sum(risk_score(value) for value in group_items)
         group = item_group(group_items[0])
         high_risk = (
-            any(int(value.get("surf_count", 0)) >= TETRA_VERY_COMPLEX_SURFACE_COUNT for value in group_items)
+            any(_safe_int(value.get("surf_count", 0)) >= TETRA_VERY_COMPLEX_SURFACE_COUNT for value in group_items)
             or score >= 20000
         )
         if current and group != current_group:
@@ -2178,9 +2232,48 @@ def classify_all_solids_from_probe(
             continue
         f = _parse_probe_facts(line)
         sid = f.get("solid_id", 0)
-        if sid <= 0 or f.get("dx", 0) <= 0:
+        if sid <= 0:
             continue
-        dx, dy, dz = f["dx"], f["dy"], f["dz"]
+        dx = _safe_float(f.get("dx", 0) or 0)
+        dy = _safe_float(f.get("dy", 0) or 0)
+        dz = _safe_float(f.get("dz", 0) or 0)
+        if dx <= 0 or dy <= 0 or dz <= 0:
+            fallback_strategy = "tetra_plain"
+            results[str(sid)] = {
+                "solid_id": sid,
+                "strategy": fallback_strategy,
+                "component_name": _generate_geometry_component_name(f, fallback_strategy, suffix_solid_id=True),
+                "raw_probe_line": stripped,
+                "element_size": 1.0,
+                "min_element_size": 0.5,
+                "max_shell_elements_before_tetmesh": TETRA_MAX_SHELL_ELEMENTS,
+                "allow_tetmesh": True,
+                "allow_surface_mesh": True,
+                "source_surface_id": _safe_int(f.get("source_surface_id", -1) or -1, -1),
+                "target_surface_id": _safe_int(f.get("target_surf", f.get("target_surface_id", -1)) or -1, -1),
+                "source_loop_count": _safe_int(f.get("source_loop_count", 0) or 0),
+                "source_inner_loop_count": _safe_int(f.get("source_inner_loop_count", 0) or 0),
+                "source_boundary_edge_count": _safe_int(f.get("source_boundary_edge_count", 0) or 0),
+                "source_boundary_node_count": _safe_int(f.get("source_boundary_node_count", 0) or 0),
+                "drag_axis": f.get("drag_axis", ""),
+                "axis_mode": str(f.get("axis_mode", "global") or "global").lower(),
+                "axis_vec": _unit_vector(_probe_float_list_value(f.get("axis_vec"))),
+                "axis_p0": _probe_float_list_value(f.get("axis_p0")),
+                "axis_p1": _probe_float_list_value(f.get("axis_p1")),
+                "drag_distance_hint": _safe_float(f.get("drag_distance_hint", 0.0) or 0.0),
+                "gear_axis": f.get("gear_axis", f.get("drag_axis", "")),
+                "geometry_confirms_gear_teeth": False,
+                "gear_detection_enabled": bool(use_gear_tooth_refinement),
+                "gear_probe_reason": "",
+                "gear_probe_tooth_surface_ids": [],
+                "gear_probe_tooth_surface_count": 0,
+                "gear_tooth_surface_ids": [],
+                "gear_tooth_surface_count": 0,
+                "surf_count": _safe_int(f.get("surf_count", 0) or 0),
+                "dims": {"dx": dx, "dy": dy, "dz": dz, "mn": 0.0, "md": 0.0, "mx": 0.0},
+                "evidence": ["missing or invalid probe dimension dx/dy/dz"],
+            }
+            continue
         slender = f.get("slender", 1)
         sc = f.get("surf_count", 6)
         dims = sorted([dx, dy, dz])
@@ -2199,17 +2292,17 @@ def classify_all_solids_from_probe(
         elem_size = 1.0
         min_elem_size = 0.5
         src_surf = f.get("source_surface_id", -1)
-        source_loops = int(f.get("source_loop_count", 0) or 0)
-        source_inner_loops = int(f.get("source_inner_loop_count", 0) or 0)
-        source_boundary_edges = int(f.get("source_boundary_edge_count", 0) or 0)
-        source_boundary_nodes = int(f.get("source_boundary_node_count", 0) or 0)
+        source_loops = _safe_int(f.get("source_loop_count", 0) or 0)
+        source_inner_loops = _safe_int(f.get("source_inner_loop_count", 0) or 0)
+        source_boundary_edges = _safe_int(f.get("source_boundary_edge_count", 0) or 0)
+        source_boundary_nodes = _safe_int(f.get("source_boundary_node_count", 0) or 0)
         drag_source_has_boundary = source_loops >= 1 and source_boundary_edges >= 4
         axis_mode = str(f.get("axis_mode", "global") or "global").lower()
         axis_vec = _unit_vector(_probe_float_list_value(f.get("axis_vec")))
         axis_p0 = _probe_float_list_value(f.get("axis_p0"))
         axis_p1 = _probe_float_list_value(f.get("axis_p1"))
-        target_surf = int(f.get("target_surf", f.get("target_surface_id", -1)) or -1)
-        drag_distance_hint = float(f.get("drag_distance_hint", 0.0) or 0.0)
+        target_surf = _safe_int(f.get("target_surf", f.get("target_surface_id", -1)) or -1, -1)
+        drag_distance_hint = _safe_float(f.get("drag_distance_hint", 0.0) or 0.0)
         oblique_distance_upper = 2.60 if sc <= 12 and mx > 0 and mn / mx <= 0.18 else 1.70
         oblique_drag_distance_ok = (
             axis_mode != "oblique"
@@ -2233,7 +2326,7 @@ def classify_all_solids_from_probe(
             if use_gear_tooth_refinement
             else []
         )
-        gear_tooth_count = int(f.get("gear_tooth_count", len(gear_tooth_surface_ids)) or 0) if use_gear_tooth_refinement else 0
+        gear_tooth_count = _safe_int(f.get("gear_tooth_count", len(gear_tooth_surface_ids)) or 0) if use_gear_tooth_refinement else 0
         
         if gear_reason:
             strategy = "gear_aware_tetra"
@@ -3244,12 +3337,12 @@ def recommend_tetra_sizes_from_probe_lines(
                 facts[key] = value
         if stripped.startswith("PROBE:"):
             try:
-                solid_id = int(facts.get("solid", facts.get("id", "0")))
+                solid_id = _safe_int(facts.get("solid", facts.get("id", "0")))
             except (KeyError, ValueError):
                 continue
         else:
             try:
-                solid_id = int(facts["id"])
+                solid_id = _safe_int(facts["id"])
             except (KeyError, ValueError):
                 continue
         if facts.get("exists") == "0" or facts.get("bbox_ok") == "0":
@@ -3264,18 +3357,18 @@ def recommend_tetra_sizes_from_probe_lines(
         dims = []
         for key in ("dx", "dy", "dz"):
             try:
-                dims.append(float(facts.get(key, "0")))
+                dims.append(_safe_float(facts.get(key, "0")))
             except ValueError:
                 dims.append(0.0)
         positive_dims = [value for value in dims if value > 0]
         min_dim = min(positive_dims) if positive_dims else 0.0
         max_dim = max(positive_dims) if positive_dims else 0.0
         try:
-            slender = float(facts.get("slender", "0"))
+            slender = _safe_float(facts.get("slender", "0"))
         except ValueError:
             slender = 0.0
         try:
-            surf_count = int(facts.get("surf_count", "0"))
+            surf_count = _safe_int(facts.get("surf_count", "0"))
         except ValueError:
             surf_count = 0
 
@@ -4526,19 +4619,23 @@ def generate_batched_plain_tetra_tcl(
     common_end = 0
 
     for index, item in enumerate(solids):
-        sid = int(item.get("solid_id", 0))
+        sid = _safe_int(item.get("solid_id", 0))
         comp = str(item.get("component_name", "")).strip()
         if sid <= 0 or not comp:
             raise ValueError(f"Invalid tetra solid spec: {item}")
-        elem = float(item.get("element_size", default_element_size))
-        mn = float(item.get("min_element_size", default_min_element_size))
-        max_shell = int(item.get("max_shell_elements_before_tetmesh", TETRA_MAX_SHELL_ELEMENTS))
+        elem = _safe_float(item.get("element_size", default_element_size), float(default_element_size))
+        mn = _safe_float(item.get("min_element_size", default_min_element_size), float(default_min_element_size))
+        max_shell = _safe_int(item.get("max_shell_elements_before_tetmesh", TETRA_MAX_SHELL_ELEMENTS), TETRA_MAX_SHELL_ELEMENTS)
         allow_tet = bool(item.get("allow_tetmesh", True))
         allow_surf = bool(item.get("allow_surface_mesh", True))
-        surf_count = int(item.get("surf_count", 0) or 0)
+        surf_count = _safe_int(item.get("surf_count", 0) or 0)
         gear_tooth_ids = item.get("gear_tooth_surface_ids", []) or []
         dims = item.get("dims", {}) if isinstance(item.get("dims", {}), dict) else {}
-        diagonal = float((float(dims.get("dx", 0)) ** 2 + float(dims.get("dy", 0)) ** 2 + float(dims.get("dz", 0)) ** 2) ** 0.5)
+        diagonal = (
+            _safe_float(dims.get("dx", 0)) ** 2
+            + _safe_float(dims.get("dy", 0)) ** 2
+            + _safe_float(dims.get("dz", 0)) ** 2
+        ) ** 0.5
         recommended_timeout = _estimate_tetra_timeout_seconds(
             surf_count=surf_count,
             min_element_size=mn,
@@ -4786,8 +4883,8 @@ def generate_gear_tooth_preview_tcl(
         'puts "MCP_GEAR_TOOTH_PREVIEW_BEGIN gear_count=' + str(len(gear_items)) + '"',
     ]
     total_surfaces = 0
-    for item in sorted(gear_items, key=lambda value: int(value.get("solid_id", 0) or 0)):
-        sid = int(item.get("solid_id", 0) or 0)
+    for item in sorted(gear_items, key=lambda value: _safe_int(value.get("solid_id", 0) or 0)):
+        sid = _safe_int(item.get("solid_id", 0) or 0)
         surf_ids = []
         for value in item.get("gear_tooth_surface_ids", []) or []:
             try:
@@ -6743,7 +6840,7 @@ def build_chinese_meshing_workflow_report(report_data: dict[str, Any]) -> str:
     if part_parameters:
         lines.append("四、按部件划分参数明细")
         lines.append("-" * 28)
-        for item in sorted(part_parameters, key=lambda value: int(value.get("solid_id", 0) or 0)):
+        for item in sorted(part_parameters, key=lambda value: _safe_int(value.get("solid_id", 0) or 0)):
             sid = item.get("solid_id", "")
             comp = item.get("component_name", "")
             strategy = item.get("strategy", "")

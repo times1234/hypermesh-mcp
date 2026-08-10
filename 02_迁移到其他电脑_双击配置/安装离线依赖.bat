@@ -1,7 +1,7 @@
 @echo off
 setlocal
 
-set "PROJECT_DIR=%~dp0"
+set "PROJECT_DIR=%~dp0..\\"
 cd /d "%PROJECT_DIR%"
 
 set "PYTHON_CMD="

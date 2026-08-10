@@ -1,8 +1,11 @@
 ' HyperMesh MCP SSE Server - silent background launcher
 ' Double-click to start the server with no visible window
 
-Dim WshShell, strCommand
+Dim WshShell, strCommand, fso, launcherDir, projectRoot
 Set WshShell = CreateObject("Wscript.Shell")
+Set fso = CreateObject("Scripting.FileSystemObject")
+launcherDir = fso.GetParentFolderName(WScript.ScriptFullName)
+projectRoot = fso.GetParentFolderName(launcherDir)
 
 ' Set environment variables
 Dim env
@@ -12,7 +15,7 @@ If env("HYPERMESH_BATCH_EXE") = "" Then
 End If
 
 ' Run Python server hidden (0 = hidden window, False = don't wait)
-strCommand = "python """ & CreateObject("Scripting.FileSystemObject").GetParentFolderName(WScript.ScriptFullName) & "\hypermesh_mcp_server.py"" --transport sse --host 127.0.0.1 --port 8742"
+strCommand = "python """ & projectRoot & "\hypermesh_mcp_server.py"" --transport sse --host 127.0.0.1 --port 8742"
 WshShell.Run strCommand, 0, False
 
 Set WshShell = Nothing

@@ -7,6 +7,7 @@ import sys
 import time
 import tkinter as tk
 import json
+import ctypes
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
@@ -14,6 +15,21 @@ from tkinter import filedialog, messagebox, ttk
 ROOT = Path(__file__).resolve().parent
 RUNS_DIR = ROOT / "runs"
 OUTPUTS_DIR = ROOT / "outputs"
+
+
+def _enable_windows_dpi_awareness() -> None:
+    """Make the standalone Tk panel crisp on high-DPI Windows displays."""
+    if not sys.platform.startswith("win"):
+        return
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
 
 
 def _hidden_subprocess_kwargs() -> dict[str, object]:
@@ -73,9 +89,9 @@ class BatchMeshingPanel:
         self._build_ui()
 
     def _build_ui(self) -> None:
-        self.root.title("HyperMesh 后台自动网格划分")
-        self.root.geometry("1080x900+120+60")
-        self.root.minsize(980, 700)
+        self.root.title("HyperMesh 自动网格划分")
+        self.root.geometry("1480x1260+80+40")
+        self.root.minsize(1280, 680)
 
         style = ttk.Style()
         for theme in ("vista", "xpnative", "winnative", "default"):
@@ -85,15 +101,19 @@ class BatchMeshingPanel:
                     break
                 except tk.TclError:
                     continue
+        self.root.option_add("*Font", ("Microsoft YaHei UI", 10))
         style.configure("Root.TFrame", background="#edf1f7")
-        style.configure("Card.TLabelframe", background="#ffffff", padding=12)
-        style.configure("Card.TLabelframe.Label", font=("Microsoft YaHei UI", 12, "bold"))
+        style.configure("Card.TLabelframe", background="#ffffff", foreground="#172033", padding=12)
+        style.configure("Card.TLabelframe.Label", background="#ffffff", foreground="#172033", font=("Microsoft YaHei UI", 13, "bold"))
         style.configure("Title.TLabel", background="#edf1f7", foreground="#172033", font=("Microsoft YaHei UI", 16, "bold"))
         style.configure("Sub.TLabel", background="#edf1f7", foreground="#5c6675", font=("Microsoft YaHei UI", 10))
-        style.configure("Status.TLabel", background="#dbeafe", foreground="#17324d", font=("Microsoft YaHei UI", 11, "bold"), padding=(10, 6))
-        style.configure("TButton", font=("Microsoft YaHei UI", 10, "bold"), padding=(10, 5))
-        style.configure("TLabel", font=("Microsoft YaHei UI", 10))
-        style.configure("TEntry", padding=4)
+        style.configure("Status.TLabel", background="#dbeafe", foreground="#17324d", font=("Microsoft YaHei UI", 12, "bold"), padding=(10, 6))
+        style.configure("Panel.TLabel", background="#ffffff", foreground="#1e293b", font=("Microsoft YaHei UI", 12))
+        style.configure("Hint.TLabel", background="#ffffff", foreground="#697386", font=("Microsoft YaHei UI", 9))
+        style.configure("Panel.TCheckbutton", background="#ffffff", foreground="#1e293b", font=("Microsoft YaHei UI", 11))
+        style.configure("Panel.TEntry", font=("Microsoft YaHei UI", 12), padding=5)
+        style.configure("Panel.TButton", font=("Microsoft YaHei UI", 12, "bold"), padding=(14, 7))
+        style.configure("TButton", font=("Microsoft YaHei UI", 12, "bold"), padding=(14, 7))
 
         root = ttk.Frame(self.root, padding=16, style="Root.TFrame")
         root.grid(row=0, column=0, sticky="nsew")
@@ -102,8 +122,8 @@ class BatchMeshingPanel:
         root.grid_columnconfigure(0, weight=1)
         root.grid_rowconfigure(5, weight=1)
 
-        ttk.Label(root, text="HyperMesh 后台自动网格划分面板", style="Title.TLabel").grid(row=0, column=0, sticky="ew")
-        ttk.Label(root, text="选择 STP/STEP/HM 模型后，程序会自动调用 HyperMesh 后台批处理划分；运行时可继续操作可视 HyperMesh。", style="Sub.TLabel").grid(row=1, column=0, sticky="ew", pady=(2, 8))
+        ttk.Label(root, text="HyperMesh 自动网格划分面板", style="Title.TLabel").grid(row=0, column=0, sticky="ew")
+        ttk.Label(root, text="导入模型后，点击开始划分即可执行完整流程；运行日志会实时显示在下方。", style="Sub.TLabel").grid(row=1, column=0, sticky="ew", pady=(2, 8))
         ttk.Label(root, textvariable=self.status, style="Status.TLabel", anchor="w").grid(row=2, column=0, sticky="ew", pady=(0, 10))
 
         main = ttk.Frame(root, style="Root.TFrame")
@@ -112,48 +132,59 @@ class BatchMeshingPanel:
         main.grid_columnconfigure(1, weight=1)
 
         left = ttk.Labelframe(main, text="项目和尺寸限制", style="Card.TLabelframe")
-        right = ttk.Labelframe(main, text="质量和齿面参数", style="Card.TLabelframe")
+        right = ttk.Labelframe(main, text="质量和修复参数", style="Card.TLabelframe")
         left.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
         right.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
-        left.grid_columnconfigure(1, weight=1)
-        right.grid_columnconfigure(1, weight=1)
+        left.grid_columnconfigure(0, weight=0, minsize=160)
+        left.grid_columnconfigure(1, weight=1, minsize=120)
+        left.grid_columnconfigure(2, weight=0, minsize=112)
+        right.grid_columnconfigure(0, weight=0, minsize=170)
+        right.grid_columnconfigure(1, weight=0, minsize=92)
+        right.grid_columnconfigure(2, weight=1)
 
         self._file_row(left, 0, "输入模型", "input", self._browse_input)
-        self._file_row(left, 1, "输出 HM", "output", self._browse_output)
-        self._entry_row(left, 4, "drag 尺寸下限", "drag_element_size_min")
-        self._entry_row(left, 5, "drag 尺寸上限", "drag_element_size_max")
-        self._entry_row(left, 6, "tetra 目标下限", "tetra_element_size_min")
-        self._entry_row(left, 7, "tetra 目标上限", "tetra_element_size_max")
-        self._entry_row(left, 8, "tetra 最小下限", "tetra_min_element_size_min")
-        self._entry_row(left, 9, "tetra 最小上限", "tetra_min_element_size_max")
-        self._entry_row(left, 10, "spin 份数下限", "spin_density_min")
-        self._entry_row(left, 11, "spin 份数上限", "spin_density_max")
-        self._entry_row(left, 12, "spin section size min", "spin_section_element_size_min")
-        self._entry_row(left, 13, "spin section size max", "spin_section_element_size_max")
+        self._file_row(left, 1, "输出 HM 文件", "output", self._browse_output)
+        ttk.Separator(left, orient="horizontal").grid(row=2, column=0, columnspan=3, sticky="ew", pady=7)
+        self._entry_row(left, 3, "drag 尺寸下限", "drag_element_size_min", "自动尺寸下限")
+        self._entry_row(left, 4, "drag 尺寸上限", "drag_element_size_max", "自动尺寸上限")
+        self._entry_row(left, 5, "tetra目标下限", "tetra_element_size_min", "目标尺寸下限")
+        self._entry_row(left, 6, "tetra目标上限", "tetra_element_size_max", "目标尺寸上限")
+        self._entry_row(left, 7, "tetra最小下限", "tetra_min_element_size_min", "最小尺寸下限")
+        self._entry_row(left, 8, "tetra最小上限", "tetra_min_element_size_max", "最小尺寸上限")
+        self._entry_row(left, 9, "spin份数下限", "spin_density_min", "按半径自动计算后的下限")
+        self._entry_row(left, 10, "spin份数上限", "spin_density_max", "按半径自动计算后的上限")
+        self._entry_row(left, 11, "spin section size min", "spin_section_element_size_min", "spin section 2D size min")
+        self._entry_row(left, 12, "spin section size max", "spin_section_element_size_max", "spin section 2D size max")
+        self.auto_listener_placeholder = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            left,
+            text="开始前自动建立/刷新 HyperMesh 连接",
+            variable=self.auto_listener_placeholder,
+            style="Panel.TCheckbutton",
+        ).grid(row=13, column=0, columnspan=3, sticky="w", pady=(7, 0))
 
-        ttk.Checkbutton(right, text="drag 三层", variable=self.vars["drag_aspect_guard"]).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 6))
-        ttk.Checkbutton(right, text="启用齿面加厚/加密模型", variable=self.vars["use_gear_tooth_refinement"]).grid(row=1, column=0, columnspan=3, sticky="w", pady=(0, 6))
-        ttk.Checkbutton(right, text="失败后继续后续批次", variable=self.vars["continue_on_error"]).grid(row=2, column=0, columnspan=3, sticky="w", pady=(0, 8))
-        self._entry_row(right, 3, "drag 贴合比例", "drag_fit_tolerance_ratio")
-        self._entry_row(right, 4, "drag 重试次数", "drag_retry_count")
-        self._entry_row(right, 5, "tetra 最大偏差", "tetra_max_deviation")
-        self._entry_row(right, 6, "tetra 特征角", "tetra_feature_angle")
-        self._entry_row(right, 7, "tetra 增长率", "tetra_growth_rate")
-        self._entry_row(right, 8, "tetra 贴合比例", "tetra_fit_tolerance_ratio")
-        self._entry_row(right, 9, "最大 chord dev 下降值", "tetra_chord_dev_degrade_delta")
-        self._entry_row(right, 10, "目标 vol skew", "tetra_target_vol_skew")
-        self._entry_row(right, 11, "修复 vol skew", "tetra_repair_vol_skew")
-        self._entry_row(right, 12, "齿面 tetra 下限", "gear_tooth_element_size_min")
-        self._entry_row(right, 13, "齿面 tetra 上限", "gear_tooth_element_size_max")
-        self._entry_row(right, 14, "齿面最小下限", "gear_tooth_min_element_size_min")
-        self._entry_row(right, 15, "齿面最小上限", "gear_tooth_min_element_size_max")
-        self._entry_row(right, 16, "齿面特征角", "gear_tooth_feature_angle")
+        self._entry_row(right, 0, "drag 贴合比例", "drag_fit_tolerance_ratio", "越小越严格")
+        self._entry_row(right, 1, "drag 重试次数", "drag_retry_count")
+        self._entry_row(right, 2, "tetra 最大偏差", "tetra_max_deviation", "用于 HyperMesh 生成 2D 面")
+        self._entry_row(right, 3, "tetra 特征角", "tetra_feature_angle")
+        self._entry_row(right, 4, "tetra 增长率", "tetra_growth_rate")
+        self._entry_row(right, 5, "tetra 贴合比例", "tetra_fit_tolerance_ratio")
+        self._entry_row(right, 6, "最大 chord dev 下降值", "tetra_chord_dev_degrade_delta", "修复后最大 chord dev 增量超限则退回")
+        self._entry_row(right, 7, "目标 vol skew", "tetra_target_vol_skew")
+        self._entry_row(right, 8, "修复 vol skew", "tetra_repair_vol_skew")
+        ttk.Checkbutton(right, text="drag三层", variable=self.vars["drag_aspect_guard"], style="Panel.TCheckbutton").grid(row=9, column=0, columnspan=3, sticky="w", pady=(7, 0))
+        ttk.Checkbutton(right, text="启用齿面加厚/加密模型", variable=self.vars["use_gear_tooth_refinement"], style="Panel.TCheckbutton").grid(row=10, column=0, columnspan=3, sticky="w", pady=(7, 0))
+        self._entry_row(right, 11, "齿面tetra下限", "gear_tooth_element_size_min", "默认=上限，固定尺寸")
+        self._entry_row(right, 12, "齿面tetra上限", "gear_tooth_element_size_max", "默认=下限，固定尺寸")
+        self._entry_row(right, 13, "齿面最小下限", "gear_tooth_min_element_size_min", "默认=上限，固定最小尺寸")
+        self._entry_row(right, 14, "齿面最小上限", "gear_tooth_min_element_size_max", "默认=下限，固定最小尺寸")
+        self._entry_row(right, 15, "齿面特征角", "gear_tooth_feature_angle", "默认比普通tetra小30%")
 
         logbox = ttk.Labelframe(root, text="运行日志", style="Card.TLabelframe")
         logbox.grid(row=5, column=0, sticky="nsew", pady=(0, 10))
         logbox.grid_rowconfigure(0, weight=1)
         logbox.grid_columnconfigure(0, weight=1)
-        self.log_text = tk.Text(logbox, height=10, wrap="none", state="disabled", font=("Consolas", 10), background="#101828", foreground="#e5e7eb", relief="flat")
+        self.log_text = tk.Text(logbox, height=8, wrap="none", state="disabled", font=("Consolas", 11), background="#101828", foreground="#e5e7eb", insertbackground="#e5e7eb", relief="flat", borderwidth=0)
         yscroll = ttk.Scrollbar(logbox, orient="vertical", command=self.log_text.yview)
         xscroll = ttk.Scrollbar(logbox, orient="horizontal", command=self.log_text.xview)
         self.log_text.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
@@ -163,17 +194,30 @@ class BatchMeshingPanel:
 
         actions = ttk.Frame(root, style="Root.TFrame")
         actions.grid(row=6, column=0, sticky="ew")
-        ttk.Button(actions, text="开始划分", command=self.start).grid(row=0, column=0, padx=(0, 12))
-        ttk.Button(actions, text="停止", command=self.stop).grid(row=0, column=1, padx=12)
+        ttk.Button(actions, text="仅建立连接", command=self._check_backend, style="Panel.TButton", width=12).grid(row=0, column=0, padx=(0, 12))
+        ttk.Button(actions, text="开始划分", command=self.start, style="Panel.TButton", width=12).grid(row=0, column=1, padx=12)
+        ttk.Button(actions, text="后台划分", command=self.start, style="Panel.TButton", width=12).grid(row=0, column=2, padx=12)
+        ttk.Button(actions, text="只划分齿面网格", command=self._unsupported_in_background, style="Panel.TButton", width=14).grid(row=0, column=3, padx=12)
+        ttk.Button(actions, text="删除齿面网格", command=self._unsupported_in_background, style="Panel.TButton", width=14).grid(row=0, column=4, padx=12)
+        ttk.Button(actions, text="停止", command=self.stop, style="Panel.TButton", width=8).grid(row=0, column=5, padx=12)
 
-    def _entry_row(self, parent: ttk.Widget, row: int, label: str, key: str) -> None:
-        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="ew", padx=(0, 10), pady=4)
-        ttk.Entry(parent, textvariable=self.vars[key], width=16).grid(row=row, column=1, sticky="ew", pady=4)
+    def _entry_row(self, parent: ttk.Widget, row: int, label: str, key: str, hint: str = "") -> None:
+        ttk.Label(parent, text=label, style="Panel.TLabel").grid(row=row, column=0, sticky="ew", padx=(0, 12), pady=4)
+        ttk.Entry(parent, textvariable=self.vars[key], width=10, style="Panel.TEntry").grid(row=row, column=1, sticky="w", pady=4)
+        if hint:
+            ttk.Label(parent, text=hint, style="Hint.TLabel").grid(row=row, column=2, sticky="w", padx=(10, 0), pady=4)
 
     def _file_row(self, parent: ttk.Widget, row: int, label: str, key: str, command) -> None:
-        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="ew", padx=(0, 10), pady=5)
-        ttk.Entry(parent, textvariable=self.vars[key]).grid(row=row, column=1, sticky="ew", pady=5)
-        ttk.Button(parent, text="浏览", command=command).grid(row=row, column=2, sticky="ew", padx=(8, 0), pady=5)
+        ttk.Label(parent, text=label, style="Panel.TLabel").grid(row=row, column=0, sticky="ew", padx=(0, 12), pady=5)
+        ttk.Entry(parent, textvariable=self.vars[key], width=18, style="Panel.TEntry").grid(row=row, column=1, sticky="ew", pady=5)
+        ttk.Button(parent, text="浏览", command=command, style="Panel.TButton", width=10).grid(row=row, column=2, sticky="ew", padx=(8, 0), pady=5)
+
+    def _check_backend(self) -> None:
+        self.status.set("状态：后台版无需连接可视 HyperMesh，请直接开始划分")
+        self._append_log("后台版使用 hmbatch.exe 执行，不需要连接当前打开的 HyperMesh 窗口。\n")
+
+    def _unsupported_in_background(self) -> None:
+        messagebox.showinfo("后台版提示", "纯后台入口暂不单独执行这个 HM 界面专用操作；请在 HyperMesh 内面板使用该按钮。")
 
     def _browse_input(self) -> None:
         picked = filedialog.askopenfilename(
@@ -438,6 +482,7 @@ class BatchMeshingPanel:
 
 
 def main() -> None:
+    _enable_windows_dpi_awareness()
     root = tk.Tk()
     BatchMeshingPanel(root)
     root.mainloop()

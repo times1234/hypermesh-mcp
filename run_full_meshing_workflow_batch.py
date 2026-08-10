@@ -32,6 +32,17 @@ RUNS_DIR = ROOT / "runs"
 OUTPUTS_DIR = ROOT / "outputs"
 
 
+def _hm_ascii_work_dir() -> Path:
+    """Return an ASCII-only working directory for hmbatch-owned files."""
+    drive = ROOT.drive or Path.cwd().drive
+    if drive:
+        base = Path(f"{drive}\\hm_ansa_exp_hmbatch_work")
+    else:
+        base = ROOT.parent / "hm_ansa_exp_hmbatch_work"
+    base.mkdir(exist_ok=True)
+    return base
+
+
 def _now_stamp() -> str:
     return time.strftime("%Y%m%d_%H%M%S")
 
@@ -104,10 +115,13 @@ def _write_popup_report(
     repair_summary: dict[str, Any],
 ) -> str:
     errors = summary.get("errors") or []
+    no_solid_errors = [item for item in errors if item.get("status") in {"no_solid_entities", "zero_mesh_elements"}]
     probe_skipped = (summary.get("steps", {}).get("probe", {}) or {}).get("skipped_solids", []) or []
-    quality_errors = [item for item in errors if item.get("step") == "tetra_quality"]
+    quality_warnings = list(summary.get("quality_warnings") or [])
+    # Backward compatible with reports produced before 2D fallback was downgraded from error to warning.
+    quality_warnings.extend(item for item in errors if item.get("step") == "tetra_quality")
     by_solid: dict[int, dict[str, Any]] = {}
-    for item in quality_errors:
+    for item in quality_warnings:
         for solid in item.get("solids") or []:
             try:
                 sid = int(solid.get("solid_id"))
@@ -117,6 +131,20 @@ def _write_popup_report(
             merged.update(solid)
     rolled_back = [by_solid[sid] for sid in sorted(by_solid)]
     sections: list[str] = []
+    if no_solid_errors:
+        lines = [
+            "HM 后台划分未生成网格",
+            "",
+        ]
+        for item in no_solid_errors:
+            if item.get("status") == "no_solid_entities":
+                lines.append(
+                    f"- 输入模型没有检测到 solid 体；导入后 surface 数量：{item.get('surface_count', 0)}。"
+                )
+                lines.append("- 当前 HM 后台脚本只处理 solid 体网格，surface-only STEP 暂不会自动划分。")
+            elif item.get("status") == "zero_mesh_elements":
+                lines.append("- HM 后台最终单元数量为 0。")
+        sections.append("\n".join(lines))
     if probe_skipped:
         lines = [
             "后台探针跳过提示",
@@ -155,7 +183,7 @@ def _needs_ascii_stage(path: Path) -> bool:
 def _stage_cad_input_for_hmbatch(input_path: Path, stamp: str) -> Path:
     if not _needs_ascii_stage(input_path):
         return input_path
-    staged = RUNS_DIR / f"batch_input_{stamp}{input_path.suffix.lower()}"
+    staged = _hm_ascii_work_dir() / f"batch_input_{stamp}{input_path.suffix.lower()}"
     staged.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(input_path, staged)
     _log(f"  - staged CAD input for hmbatch: {staged}")
@@ -166,7 +194,7 @@ def _prepare_working_model(args: argparse.Namespace, stamp: str) -> tuple[Path, 
     input_path = Path(args.input).resolve()
     if not input_path.exists():
         raise FileNotFoundError(f"Input model was not found: {input_path}")
-    working_model = RUNS_DIR / f"batch_working_{stamp}.hm"
+    working_model = _hm_ascii_work_dir() / f"batch_working_{stamp}.hm"
     ext = input_path.suffix.lower()
     response: dict[str, Any]
     if ext == ".hm":
@@ -298,14 +326,18 @@ def _skipped_solids_from_probe_lines(
     lines: list[str],
     targets: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    target_by_id = {int(item["solid_id"]): item for item in (targets or [])}
+    target_by_id = {
+        hm._safe_int(item.get("solid_id", 0)): item
+        for item in (targets or [])
+        if hm._safe_int(item.get("solid_id", 0)) > 0
+    }
     skipped: list[dict[str, Any]] = []
     for line in lines:
         if not line.startswith("MCP_PROBE_SOLID"):
             continue
         facts = _probe_line_facts(line)
         try:
-            sid = int(facts.get("id", "0"))
+            sid = hm._safe_int(facts.get("id", "0"))
         except ValueError:
             continue
         if sid <= 0 or (facts.get("exists") != "0" and facts.get("bbox_ok") == "1"):
@@ -320,7 +352,7 @@ def _skipped_solids_from_probe_lines(
             {
                 "solid_id": sid,
                 "component_name": target.get("component_name", ""),
-                "surf_count": int(facts.get("surf_count", target.get("surf_count", 0)) or 0),
+                "surf_count": hm._safe_int(facts.get("surf_count", target.get("surf_count", 0)) or 0),
                 "status": "probe_failed_skip_meshing",
                 "reason": reason,
             }
@@ -389,7 +421,10 @@ def _probe_model(args: argparse.Namespace, working_model: Path, stamp: str) -> t
     completed_solids: list[int] = []
     per_solid_logs: list[dict[str, Any]] = []
     for index, target in enumerate(targets, start=1):
-        sid = int(target["solid_id"])
+        sid = hm._safe_int(target.get("solid_id", 0))
+        if sid <= 0:
+            _log(f"    probe solid {index}/{len(targets)} skipped: invalid solid_id={target.get('solid_id')!r}")
+            continue
         _log(f"    probe solid {index}/{len(targets)} id={sid}")
         single = hm.generate_geometry_probe_tcl(
             solid_ids=[sid],
@@ -476,6 +511,22 @@ def _final_save_and_count(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     script = f"""
 puts "MCP_FINAL_SAVE_BEGIN"
+set mcp_removed_assembly_count 0
+foreach mcp_entity_type {{assems assemblies}} {{
+    if {{![catch {{
+        *createmark $mcp_entity_type 1 all
+        set mcp_assembly_ids [hm_getmark $mcp_entity_type 1]
+    }}]}} {{
+        set mcp_assembly_count [llength $mcp_assembly_ids]
+        if {{$mcp_assembly_count > 0}} {{
+            catch {{hm_answernext yes}}
+            if {{![catch {{*deletemark $mcp_entity_type 1}}]}} {{
+                incr mcp_removed_assembly_count $mcp_assembly_count
+            }}
+        }}
+    }}
+}}
+puts "MCP_ASSEMBLIES_CLEANED count=$mcp_removed_assembly_count"
 *writefile "{_tcl_path(output_path)}" 1
 puts "MCP_FINAL_SAVE_DONE path={_tcl_path(output_path)}"
 *createmark elems 1 all
@@ -607,7 +658,12 @@ def run_workflow(args: argparse.Namespace) -> dict[str, Any]:
     stamp = args.stamp or _now_stamp()
     RUNS_DIR.mkdir(exist_ok=True)
     OUTPUTS_DIR.mkdir(exist_ok=True)
-    output_path = Path(args.output).resolve() if args.output else OUTPUTS_DIR / f"full_mesh_batch_{stamp}.hm"
+    requested_output_path = Path(args.output).resolve() if args.output else OUTPUTS_DIR / f"full_mesh_batch_{stamp}.hm"
+    if _needs_ascii_stage(requested_output_path):
+        output_path = _hm_ascii_work_dir() / f"{requested_output_path.stem}_{stamp}{requested_output_path.suffix or '.hm'}"
+        _log(f"  - using ASCII hmbatch output path: {output_path}")
+    else:
+        output_path = requested_output_path
     report_path = RUNS_DIR / f"workflow_report_{stamp}.txt"
     diagnostic_log_path = RUNS_DIR / f"workflow_diagnostics_{stamp}.jsonl"
 
@@ -620,6 +676,7 @@ def run_workflow(args: argparse.Namespace) -> dict[str, Any]:
         "steps": {},
         "errors": [],
         "warnings": [],
+        "quality_warnings": [],
         "diagnostic_log_path": str(diagnostic_log_path),
     }
     visible_runner._diag(diagnostic_log_path, "batch_workflow_start", workflow=workflow)
@@ -853,7 +910,10 @@ def run_workflow(args: argparse.Namespace) -> dict[str, Any]:
     spin_step: dict[str, Any] = {"count": len(spin_solids), "completed": [], "fallback_to_tetra": [], "failed": []}
     spin_responses: dict[str, dict[str, Any]] = {}
     for spin_solid in spin_solids:
-        sid = int(spin_solid["solid_id"])
+        sid = hm._safe_int(spin_solid.get("solid_id", 0))
+        if sid <= 0:
+            spin_step["failed"].append({"solid_id": spin_solid.get("solid_id", ""), "error": "invalid spin solid_id"})
+            continue
         try:
             spin_size = float(args.spin_element_size or spin_solid.get("element_size") or args.drag_element_size)
             axis_point = spin_solid.get("spin_axis_point")
@@ -992,7 +1052,11 @@ def run_workflow(args: argparse.Namespace) -> dict[str, Any]:
             {
                 "batch": batch_index,
                 "solid_ids": solid_ids,
-                "solid_names": {str(solid["solid_id"]): solid.get("component_name", "") for solid in solids},
+                "solid_names": {
+                    str(hm._safe_int(solid.get("solid_id", 0))): solid.get("component_name", "")
+                    for solid in solids
+                    if hm._safe_int(solid.get("solid_id", 0)) > 0
+                },
                 "script_path": str(script_path),
                 "log_path": str(log_path),
                 "reason": batch.get("reason", ""),
@@ -1092,7 +1156,7 @@ def run_workflow(args: argparse.Namespace) -> dict[str, Any]:
         for sid, name in (batch.get("solid_names") or {}).items()
     }
     repair_by_solid = repair_summary.get("repair_by_solid", {})
-    quality_error_keys = {
+    quality_warning_keys = {
         "tetra_deleted_keep_surface_shells_count": ("rolled_back_to_surface_mesh", "tetra_deleted_keep_surface_shells"),
         "crash_guard_keep_surface_mesh_count": ("crash_guard_keep_surface_mesh", "crash_guard_keep_surface_mesh"),
         "extreme_aspect_keep_surface_mesh_count": ("extreme_aspect_keep_surface_mesh", "extreme_aspect_keep_surface_mesh"),
@@ -1101,7 +1165,7 @@ def run_workflow(args: argparse.Namespace) -> dict[str, Any]:
         "surface_backup_failed_keep_surface_mesh_count": ("surface_backup_failed_keep_surface_mesh", "surface_backup_failed_keep_surface_mesh"),
         "tetmesh_failed_keep_surface_mesh_count": ("tetmesh_failed_keep_surface_mesh", "tetmesh_failed_keep_surface_mesh"),
     }
-    for key, (status, solid_flag) in quality_error_keys.items():
+    for key, (status, solid_flag) in quality_warning_keys.items():
         count = int(aggregate.get(key) or 0)
         if count <= 0:
             continue
@@ -1113,7 +1177,7 @@ def run_workflow(args: argparse.Namespace) -> dict[str, Any]:
             for sid, info in sorted(repair_by_solid.items(), key=lambda pair: int(pair[0]))
             if int(info.get(solid_flag) or 0) > 0
         ]
-        workflow["errors"].append(
+        workflow["quality_warnings"].append(
             {
                 "step": "tetra_quality",
                 "status": status,
@@ -1122,11 +1186,11 @@ def run_workflow(args: argparse.Namespace) -> dict[str, Any]:
             }
         )
         workflow["warnings"].append(
-            f"tetra quality guard: {count} solid(s) ended as {status}; see Chinese report for details."
+            f"tetra quality warning: {count} solid(s) ended as {status}; kept available 2D mesh."
         )
     tetra_result_failures = visible_runner._tetra_result_failures(repair_summary, plan_batches)
     if tetra_result_failures:
-        workflow["errors"].append(
+        workflow["quality_warnings"].append(
             {
                 "step": "tetra_result",
                 "status": "tetra_failed_or_missing",
@@ -1135,12 +1199,65 @@ def run_workflow(args: argparse.Namespace) -> dict[str, Any]:
             }
         )
         workflow["warnings"].append(
-            f"tetra result guard: {len(tetra_result_failures)} solid(s) failed or did not report a final tetra result."
+            f"tetra result warning: {len(tetra_result_failures)} solid(s) failed or did not report a final tetra result; kept available 2D mesh."
         )
-    workflow["success"] = bool(final_save.get("success")) and bool(final_save.get("output_exists")) and not workflow["errors"]
+
+    if int(workflow["steps"]["classification"].get("total_solids") or 0) <= 0:
+        import_response_text = str(import_response.get("response") or "")
+        surf_count = 0
+        match = re.search(r"MCP_BATCH_IMPORT_COUNTS\s+solids=(\d+)\s+surfs=(\d+)", import_response_text)
+        if match:
+            surf_count = int(match.group(2))
+        workflow["errors"].append(
+            {
+                "step": "classification",
+                "status": "no_solid_entities",
+                "solid_count": 0,
+                "surface_count": surf_count,
+                "message": "HM 后台流程没有检测到 solid 实体；当前 HM 自动划分脚本只处理 solid 体网格。",
+            }
+        )
+        workflow["warnings"].append(
+            f"HM imported {surf_count} surface(s) but 0 solid(s); no HM mesh was generated."
+        )
+
+    final_response_text = str(final_save.get("response") or "")
+    final_count_match = re.search(r"MCP_FINAL_COUNTS\s+elems=(\d+)\s+shells=(\d+)\s+tet4=(\d+)\s+hex8=(\d+)", final_response_text)
+    final_element_count = int(final_count_match.group(1)) if final_count_match else None
+    if final_count_match and final_element_count <= 0:
+        workflow["errors"].append(
+            {
+                "step": "final_save",
+                "status": "zero_mesh_elements",
+                "element_count": 0,
+                "message": "HM 后台流程结束后单元数量为 0，不能作为成功网格结果。",
+            }
+        )
+
+    final_output_usable = (
+        bool(final_save.get("success"))
+        and bool(final_save.get("output_exists"))
+        and (final_element_count is None or final_element_count > 0)
+    )
+    workflow["success"] = final_output_usable
+    if workflow["success"] and workflow["errors"]:
+        workflow["warnings"].append(
+            "HM workflow produced a usable final mesh, but earlier stages reported issues; treating as success with warnings."
+        )
+    if workflow["success"] and (workflow["errors"] or workflow["warnings"] or workflow["quality_warnings"]):
+        workflow["status"] = "success_with_warnings"
+        workflow["severity"] = "warning"
+    elif workflow["success"]:
+        workflow["status"] = "success"
+        workflow["severity"] = "ok"
+    else:
+        workflow["status"] = "failed"
+        workflow["severity"] = "failed"
     report_data = {
         "stamp": stamp,
         "success": workflow["success"],
+        "status": workflow["status"],
+        "severity": workflow["severity"],
         "output_hm_path": str(output_path),
         "classification": {
             **workflow["steps"]["classification"],
@@ -1157,6 +1274,7 @@ def run_workflow(args: argparse.Namespace) -> dict[str, Any]:
         "repair_summary": repair_summary,
         "errors": workflow["errors"],
         "warnings": workflow["warnings"],
+        "quality_warnings": workflow["quality_warnings"],
         "parameters": vars(args),
         "part_parameters": part_parameters,
         "skipped_probe": workflow["steps"].get("probe", {}),
@@ -1302,7 +1420,7 @@ def _write_early_failure_summary(args: argparse.Namespace, exc: Exception) -> di
         "",
         f"错误：{error_text}",
         "",
-        "如果错误是找不到 hmbatch.exe，请在项目目录双击 configure_hmbatch_path.bat，",
+        "如果错误是找不到 hmbatch.exe，请双击 02_迁移到其他电脑_双击配置\\配置hmbatch路径.bat，",
         "然后重新 source 面板并再次点击后台划分。",
     ]
     popup_path.write_text("\n".join(popup_lines).rstrip() + "\n", encoding="utf-8", errors="replace")
